@@ -23,3 +23,6 @@ On the first phone test the browser asked only for `A` (and `HTTPS`), never `AAA
 
 ## Addendum (2026-11-20): devices sharing a name
 Two devices with the same name (two Home Assistants) both answered to it, and which one a name led to changed as devices were linked. Now the device linked first keeps the name and the others get `-2`, `-3`… in the order they were linked (the group's times, ADR-0030, the same on every device), skipping numbers another device's own name has; linking another device never takes a name away. A node answers to its own name itself, so a device named like it gets a number there. The dashboard shows each device's name as it resolves.
+
+## Addendum (2026-11-28): labels kept in the owner's group
+The numbering above was worked out on each node from the devices heard at the moment, so a device offline lost its label and another of the same name could take it. Labels are now chosen once by each device and kept in the owner's group (ADR-0030, its addendum of this date): a device's `.vork` name stays the same whether it's online or not, and changes only when it's renamed. A node answers to its own label (which may have a number now, when another device held its name first).

@@ -234,7 +234,7 @@ const byAddr = () => Object.fromEntries(nodes().map((n) => [n.address, n]));
 // Heard from lately (it announces every 30 s): a route known isn't enough, it outlives the node by minutes.
 const ALIVE_S = 90;
 const alive = (n) => !!n && (n.seen_s == null || n.seen_s < ALIVE_S);
-const nameOf = (a) => { const n = byAddr()[a]; return (n && n.name) || short(a); };
+const nameOf = (a) => { const n = byAddr()[a]; return S.device_names?.[a]?.name || (n && n.name) || short(a); };
 function toast(t, bad) { const e = $("#toast"); e.textContent = t; e.className = "toast" + (bad ? " bad" : ""); e.style.display = "block"; clearTimeout(e._t); e._t = setTimeout(() => (e.style.display = "none"), 3500); }
 async function copy(v) { if (APP) { APP.copy(v); return toast("Copied: " + v); } try { await navigator.clipboard.writeText(v); toast("Copied: " + v); } catch { toast(v); } }
 const cp = (v) => v ? `<button class="copy" title="Copy" data-copy="${esc(v)}"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="9" y="9" width="11" height="11" rx="2"/><path d="M5 15V5a2 2 0 0 1 2-2h10"/></svg></button>` : "";
@@ -648,9 +648,11 @@ function pDevices() {
     <div class="card">
       <div class="card-head"><div><h2>Your devices</h2><div class="sub">They reach this node's services and each other's; names resolve as <span class="mono">name.vork</span></div></div></div>
       ${devs.length ? `<table class="devtab"><thead><tr><th>Device</th><th>Connection</th><th>IPv4</th><th>Hostname</th><th class="num">RTT</th><th class="num">Traffic</th><th></th></tr></thead><tbody>
-      ${devs.map((a) => { const n = k[a], s = sess[a], nm = (n && n.name) || short(a); const v4 = (n && n.ipv4) || derived4(a);
+      ${devs.map((a) => { const n = k[a], s = sess[a], nm = nameOf(a); const v4 = (n && n.ipv4) || derived4(a);
+        // Its .vork name from the owner's group: the same whether it's online or not.
+        const host = S.device_names?.[a]?.dns || (n && n.dns) || dnsName(nm, a);
         return `<tr><td><div class="row" style="gap:10px"><span class="dot ${alive(n) ? "ok" : "bad"}"></span><div><div class="name">${esc(nm)}</div><div class="muted small mono">${short(a)}${n?.exit ? ' · <span class="tag blue">exit</span>' : ""}</div></div></div></td>
-        <td>${reachOf(n)}</td><td class="mono">${v4 ? esc(v4) + cp(v4) : "–"}</td><td class="mono">${esc((n && n.dns) || dnsName(nm, a))}${cp((n && n.dns) || dnsName(nm, a))}</td>
+        <td>${reachOf(n)}</td><td class="mono">${v4 ? esc(v4) + cp(v4) : "–"}</td><td class="mono">${esc(host)}${cp(host)}</td>
         <td class="num">${s?.rtt_ms != null ? s.rtt_ms.toFixed(0) + " ms" : "–"}</td><td class="num small">${s ? `↓${bytes(s.rx)} ↑${bytes(s.tx)}` : "–"}</td>
         <td class="num"><button class="btn danger sm" data-unlink="${a}">Unlink</button></td></tr>`; }).join("")}
       </tbody></table>` : `<div class="empty">No devices yet: pair one with a code.</div>`}

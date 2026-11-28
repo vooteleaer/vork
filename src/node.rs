@@ -825,6 +825,8 @@ impl Node {
         let mut links = crate::links::Links::open(state.dir());
         // The owner's group agrees with vork.toml (edited by hand, or from before groups).
         links.reconcile(&cfg.devices.iter().map(hex::encode).collect::<Vec<_>>(), crate::state::unix_now());
+        // Its own name and label in the group (ADR-0030), told to the devices.
+        links.name_self(&hex::encode(my_hash), &cfg.name, crate::state::unix_now());
         links.save();
         let mut node = Node {
             my_hash,
@@ -1125,7 +1127,7 @@ impl Node {
             let token = crate::web::token(self.state.dir());
             // The certificate covers the names and addresses the dashboard is reached at.
             let host = machine_name();
-            let names = vec![host.clone(), format!("{}.{}", crate::dns::label(&self.cfg.name), crate::dns::DOMAIN), "localhost".to_string()];
+            let names = vec![host.clone(), format!("{}.{}", self.own_label(), crate::dns::DOMAIN), "localhost".to_string()];
             let mut ips: Vec<std::net::IpAddr> = vec![crate::tun::overlay(&self.my_hash).into(), self.aliases.me.into(), "127.0.0.1".parse().unwrap(), "::1".parse().unwrap()];
             if !addr.ip().is_unspecified() {
                 ips.push(addr.ip());
@@ -1326,6 +1328,8 @@ impl Node {
                         self.remember_neighbors();
                         self.reach.prune(unix_now());
                         self.reach.save();
+                        // Renamed meanwhile (settings): the devices hear the new name.
+                        self.name_self();
                         self.forget_old_routes();
                     }
                     // A few seconds for configured and remembered neighbors first.
@@ -2212,7 +2216,7 @@ impl Node {
         if label.is_empty() || label.contains('.') {
             return None;
         }
-        if label == crate::dns::label(&self.cfg.name) {
+        if label == self.own_label() {
             return Some(self.my_hash);
         }
         if label.len() >= 8 && label.len() <= 32 && label.bytes().all(|b| b.is_ascii_hexdigit()) {
@@ -2243,24 +2247,90 @@ impl Node {
         })
     }
 
-    /// The owner's devices' `.vork` labels: each its announced name's; where
-    /// several share one, the device linked first keeps it and the others get
-    /// `-2`, `-3`… in the order they were linked (the group's times, the same on
-    /// every device), so linking another device never takes a name away. This
-    /// node keeps its own name here; a device sharing it gets a number.
+    /// The owner's devices' `.vork` labels, from the group (ADR-0030): each
+    /// the label the device chose for itself and told the others, kept while
+    /// it's offline; it changes only when the device is renamed. Where two
+    /// chose the same, the first to choose holds it (and the other chooses
+    /// again). A device that hasn't told one (a node from before) gets its
+    /// announced name's, made free of the labels held, in the order devices
+    /// were linked: it never takes a held one.
     fn device_labels(&self) -> HashMap<Hash, String> {
-        let named: Vec<(String, u64, Hash)> = self
+        let me = hex::encode(self.my_hash);
+        let claims = self.links.claims(&me);
+        let mut taken: HashSet<String> = claims.keys().cloned().collect();
+        let mut out = HashMap::new();
+        let mut rest: Vec<(u64, Hash, String)> = Vec::new();
+        for d in &self.cfg.devices {
+            let a = hex::encode(d);
+            let m = self.links.group.get(&a);
+            if let Some(m) = m.filter(|m| claims.get(&m.named.label) == Some(&a)) {
+                out.insert(*d, m.named.label.clone());
+                continue;
+            }
+            let base = crate::dns::label(&self.device_name(d).unwrap_or_default());
+            if !base.is_empty() {
+                rest.push((m.map_or(u64::MAX, |m| m.added), *d, base));
+            }
+        }
+        rest.sort();
+        for (_, d, base) in rest {
+            let l = crate::links::free_label(&base, &taken);
+            taken.insert(l.clone());
+            out.insert(d, l);
+        }
+        out
+    }
+
+    /// This node's own `.vork` label: the one it chose in the group, or its
+    /// name's before it has chosen.
+    fn own_label(&self) -> String {
+        if self.links.me.label.is_empty() { crate::dns::label(&self.cfg.name) } else { self.links.me.label.clone() }
+    }
+
+    /// One of the owner's devices' name: as it gave it to the group, else as
+    /// it announces itself now (a node from before names in the group).
+    fn device_name(&self, d: &Hash) -> Option<String> {
+        self.links
+            .group
+            .get(&hex::encode(d))
+            .map(|m| m.named.name.clone())
+            .filter(|n| !n.is_empty())
+            .or_else(|| self.announced_name_of(d))
+    }
+
+    /// The owner's devices, by address: name and `.vork` name, whether
+    /// they're heard now or not.
+    fn device_names_json(&self) -> serde_json::Value {
+        let labels = self.device_labels();
+        let map: serde_json::Map<String, serde_json::Value> = self
             .cfg
             .devices
             .iter()
-            .filter_map(|d| {
-                let r = self.routes.get(d)?.values().filter(|r| r.ann.name_hash == wire::NO_NAME).min_by_key(|r| r.hops)?;
-                let label = crate::dns::label(&announced_name(&r.ann.app_data)?);
-                let added = self.links.group.get(&hex::encode(d)).map_or(u64::MAX, |m| m.added);
-                (!label.is_empty()).then_some((label, added, *d))
+            .map(|d| {
+                (hex::encode(d), json!({
+                    "name": self.device_name(d),
+                    "dns": labels.get(d).map(|l| format!("{l}.{}", crate::dns::DOMAIN)),
+                }))
             })
             .collect();
-        crate::dns::number_labels(named, &crate::dns::label(&self.cfg.name))
+        serde_json::Value::Object(map)
+    }
+
+    /// The name a node announces itself by now, if it's heard.
+    fn announced_name_of(&self, d: &Hash) -> Option<String> {
+        let r = self.routes.get(d)?.values().filter(|r| r.ann.name_hash == wire::NO_NAME).min_by_key(|r| r.hops)?;
+        announced_name(&r.ann.app_data)
+    }
+
+    /// This node's name and label in the group, as they are now: told to
+    /// the other devices when they change or another device holds the label.
+    fn name_self(&mut self) {
+        let me = hex::encode(self.my_hash);
+        let name = self.cfg.name.clone();
+        if self.links.name_self(&me, &name, crate::state::unix_now()) {
+            log(format!("this device is {}.{} for the owner's devices", self.links.me.label, crate::dns::DOMAIN));
+            self.links.save();
+        }
     }
 
     fn known_nodes(&self) -> Vec<serde_json::Value> {
@@ -4602,7 +4672,9 @@ impl Node {
                 let me = self.me_arc.clone();
                 self.identify(sid, &me);
             }
-            let body = body.get_or_insert_with(|| json!({ "devices": self.links.group }).to_string()).clone();
+            // With this node's own name and label: it speaks for itself (an
+            // older node reads only `devices`).
+            let body = body.get_or_insert_with(|| json!({ "devices": self.links.group, "me": self.links.me }).to_string()).clone();
             self.request(sid, GROUP_PATH, body.as_bytes(), None);
             self.group_sent.insert(a, (Instant::now(), rev));
         }
@@ -4728,12 +4800,7 @@ impl Node {
             if !self.cfg.devices.contains(dev) {
                 continue;
             }
-            let name = self
-                .routes
-                .get(dev)
-                .and_then(|by| by.values().min_by_key(|r| r.hops))
-                .and_then(|r| announced_name(&r.ann.app_data))
-                .unwrap_or_else(|| hex::encode(&dev[..4]));
+            let name = self.device_name(dev).unwrap_or_else(|| hex::encode(&dev[..4]));
             out.push(vork_api::OwnDestination { dest: *dev, service: String::new(), device: *dev, name: name.clone(), here: false });
             let Some((at, v)) = &e.1 else { continue };
             if at.elapsed() >= PATHS_AGAIN * 4 {
@@ -4764,10 +4831,19 @@ impl Node {
         #[derive(serde::Deserialize)]
         struct Group {
             devices: std::collections::BTreeMap<String, crate::links::Member>,
+            /// The sender's own name and label (a node from before sends none).
+            #[serde(default)]
+            me: Option<crate::links::Named>,
         }
         let Ok(g) = serde_json::from_slice::<Group>(body) else { return (STATUS_REFUSED, b"bad message".to_vec()) };
         let from = hex::encode(who);
-        let changed = self.links.merge(&g.devices, &[hex::encode(self.my_hash), from.clone()], crate::state::unix_now());
+        let now = crate::state::unix_now();
+        let changed = self.links.merge(&g.devices, &[hex::encode(self.my_hash), from.clone()], now);
+        if let Some(me) = &g.me {
+            self.links.heard_from(&from, me, now);
+        }
+        // Another device may hold this one's label now: it chooses again.
+        self.name_self();
         for (a, present) in &changed {
             self.links.forget(a);
             if *present != self.cfg.devices.iter().any(|d| hex::encode(d) == *a) {
@@ -5087,6 +5163,9 @@ impl Node {
             },
             // Every node known by its announce, as Tailscale lists a tailnet's machines.
             "nodes": self.known_nodes(),
+            // The owner's devices by name and `.vork` name, from the group:
+            // online or not.
+            "device_names": self.device_names_json(),
             "apps": self.apps.json(),
             // The owner's network for the map: how this node and each device reach the others.
             "map": {
@@ -5121,7 +5200,7 @@ impl Node {
             }),
             "dns": json!({
                 "server": crate::dns::ADDR.to_string(),
-                "name": format!("{}.{}", crate::dns::label(&self.cfg.name), crate::dns::DOMAIN),
+                "name": format!("{}.{}", self.own_label(), crate::dns::DOMAIN),
                 "upstream": self.cfg.dns_upstream.iter().map(|a| a.to_string()).collect::<Vec<_>>(),
             }),
             "reach": {
