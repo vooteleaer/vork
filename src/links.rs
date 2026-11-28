@@ -337,6 +337,37 @@ impl Links {
         changed
     }
 
+    /// A Lite device's name, label and address, put in its entry for it by
+    /// a full node that hears it (a Lite device keeps no group and can't say
+    /// them itself): when its announced `name` isn't what its entry has, or
+    /// its entry has no label or address yet. The label is chosen as a device
+    /// chooses its own; the address is its derived one unless another device
+    /// holds that. True if the entry changed (the group is told).
+    pub fn name_for_lite(&mut self, address: &str, my_address: &str, name: &str, derived: Ipv4Addr, now: u64) -> bool {
+        let Some(e) = self.group.get(address).filter(|m| m.present()) else { return false };
+        let base = crate::dns::label(name);
+        // Another device chose its label first: it gets another.
+        let lost = !e.named.label.is_empty() && self.claims(my_address).get(&e.named.label).is_some_and(|a| a != address);
+        if e.named.name == name && (base.is_empty() || !e.named.label.is_empty()) && e.named.ipv4.is_some() && !lost {
+            return false;
+        }
+        let mut named = e.named.clone();
+        if named.name != name || lost || (named.label.is_empty() && !base.is_empty()) {
+            let taken: HashSet<String> = self.claims(my_address).into_iter().filter(|(_, a)| a != address).map(|(l, _)| l).collect();
+            named.label = if base.is_empty() { String::new() } else { free_label(&base, &taken) };
+            named.name = name.to_string();
+            named.at = now.max(named.at + 1);
+        }
+        if named.ipv4.is_none() {
+            let held: HashSet<Ipv4Addr> = self.ipv4_claims(my_address).into_iter().filter(|(_, a)| a != address).map(|(v, _)| v).collect();
+            named.ipv4 = Some(free_ipv4(derived, &held));
+            named.v4_at = now.max(named.v4_at + 1);
+        }
+        self.group.get_mut(address).expect("checked").named = named;
+        self.group_rev += 1;
+        true
+    }
+
     /// Out of the owner's group (unlinked by one of its devices): nothing known any more.
     pub fn leave_group(&mut self) {
         self.group.clear();
@@ -528,6 +559,29 @@ mod tests {
         assert_eq!(old[B].added, 100);
         let back: BTreeMap<String, Member> = serde_json::from_str(r#"{"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb":{"added":5,"removed":0}}"#).unwrap();
         assert_eq!(back[B].named, Named::default());
+    }
+
+    #[test]
+    fn a_lite_device_named_for_it() {
+        let mut pc = Links::default();
+        pc.mark(B, true, 10); // the ESP32
+        name(&mut pc, A, "pc", 100);
+        let d = Ipv4Addr::new(198, 18, 187, 187);
+        assert!(pc.name_for_lite(B, A, "ESP32 test", d, 200));
+        assert_eq!((pc.group[B].named.label.as_str(), pc.group[B].named.ipv4), ("esp32-test", Some(d)));
+        // Heard again: nothing to tell.
+        assert!(!pc.name_for_lite(B, A, "ESP32 test", d, 300));
+        // Kept for it while it's offline, and passed on.
+        let mut server = Links::default();
+        server.mark(B, true, 10);
+        server.merge(&pc.group, &[], 300);
+        assert_eq!(server.group[B].named.name, "ESP32 test");
+        // Named like this node: it gets a number.
+        let mut l = Links::default();
+        l.mark(C, true, 10);
+        name(&mut l, A, "pc", 100);
+        l.name_for_lite(C, A, "pc", d, 200);
+        assert_eq!(l.group[C].named.label, "pc-2");
     }
 
     #[test]

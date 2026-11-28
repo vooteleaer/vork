@@ -2352,6 +2352,28 @@ impl Node {
             ));
             self.links.save();
         }
+        // The Lite devices heard: their names in the group for them.
+        let me = hex::encode(self.my_hash);
+        let now = crate::state::unix_now();
+        let lites: Vec<(Hash, String)> = self
+            .cfg
+            .devices
+            .iter()
+            .filter_map(|d| {
+                let r = self.routes.get(d)?.values().filter(|r| r.ann.name_hash == wire::NO_NAME).min_by_key(|r| r.hops)?;
+                (r.ann.flags & FLAG_RELAY == 0).then(|| announced_name(&r.ann.app_data).map(|n| (*d, n))).flatten()
+            })
+            .collect();
+        let mut named = false;
+        for (d, name) in lites {
+            if self.links.name_for_lite(&hex::encode(d), &me, &name, crate::alias::derive(&d), now) {
+                log(format!("the Lite device {} is {} in the owner's group", short(&d), name));
+                named = true;
+            }
+        }
+        if named {
+            self.links.save();
+        }
         // Its own address moved (another device held it first): the
         // interface takes the new one when the node starts again.
         if before.is_some() && self.links.me.ipv4 != before && self.restart_at.is_none() {
