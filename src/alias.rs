@@ -9,9 +9,11 @@
 //! Tailscale: derived from the node's address into `198.18.0.0/16` (each
 //! node's own interface carries its derived address). Other nodes get local
 //! aliases from `198.19.0.0`–`198.19.254.255`; `198.19.255.0/24` is the exit
-//! clients' (ADR-0026). Two devices deriving the same address (unlikely: about
-//! 0.3 % among 20) leave the second a local alias on that machine. The table
-//! is kept in `<state>/aliases.json`, so a name keeps its alias across restarts.
+//! clients' (ADR-0026). Each device tells the others its address in the
+//! owner's group (ADR-0030): its derived one, or, where another device held
+//! that first (about 0.3 % among 20), the next free; so every device has the
+//! same address everywhere, offline or not. The table of local aliases is
+//! kept in `<state>/aliases.json`, so a name keeps its alias across restarts.
 
 use std::collections::HashMap;
 use std::net::{Ipv4Addr, Ipv6Addr};
@@ -43,18 +45,20 @@ pub fn in_range(a: Ipv4Addr) -> bool {
 }
 
 pub struct Aliases {
-    /// This node's own address (derived).
+    /// This node's own address (as it chose it in the owner's group: its
+    /// derived one, unless another device held that first).
     pub me: Ipv4Addr,
     by_addr: HashMap<Ipv4Addr, Hash>,
     by_node: HashMap<Hash, Ipv4Addr>,
+    /// The owner's devices' addresses as the group has them (ADR-0030).
+    pinned: HashMap<Hash, Ipv4Addr>,
     file: Option<PathBuf>,
 }
 
 impl Aliases {
-    pub fn open(dir: Option<&std::path::Path>, me: &Hash) -> Aliases {
+    pub fn open(dir: Option<&std::path::Path>, me: &Hash, mine: Ipv4Addr) -> Aliases {
         let file = dir.map(|d| d.join("aliases.json"));
-        let mine = derive(me);
-        let mut a = Aliases { me: mine, by_addr: HashMap::new(), by_node: HashMap::new(), file };
+        let mut a = Aliases { me: mine, by_addr: HashMap::new(), by_node: HashMap::new(), pinned: HashMap::new(), file };
         a.by_addr.insert(mine, *me);
         a.by_node.insert(*me, mine);
         let saved: HashMap<String, String> =
@@ -75,6 +79,9 @@ impl Aliases {
     /// (unless another node has it here), else a local alias, given now if it
     /// has none.
     pub fn of(&mut self, node: &Hash, device: bool) -> Option<Ipv4Addr> {
+        if device && let Some(a) = self.pinned.get(node) {
+            return Some(*a);
+        }
         if let Some(a) = self.by_node.get(node) {
             if !device || derived_range(*a) {
                 return Some(*a);
@@ -105,6 +112,32 @@ impl Aliases {
         Some(ip)
     }
 
+    /// The owner's devices' addresses, as the group has them: each device
+    /// has its own here, whatever held it before (a node not a device any
+    /// more, or a local alias, gets another when it's next asked for).
+    pub fn pin(&mut self, devices: &HashMap<Hash, Ipv4Addr>) {
+        let mut changed = false;
+        for (node, ip) in devices {
+            if *ip == self.me || self.by_node.get(node) == Some(ip) {
+                continue;
+            }
+            if let Some(old) = self.by_node.remove(node) {
+                self.by_addr.remove(&old);
+            }
+            if let Some(other) = self.by_addr.insert(*ip, *node) {
+                if other != *node {
+                    self.by_node.remove(&other);
+                }
+            }
+            self.by_node.insert(*node, *ip);
+            changed = true;
+        }
+        self.pinned = devices.iter().filter(|(_, ip)| **ip != self.me).map(|(n, ip)| (*n, *ip)).collect();
+        if changed {
+            self.save();
+        }
+    }
+
     pub fn node(&self, ip: Ipv4Addr) -> Option<Hash> {
         self.by_addr.get(&ip).copied()
     }
@@ -115,6 +148,9 @@ impl Aliases {
 
     /// The address a node would get, without giving it one (for showing).
     pub fn peek(&self, node: &Hash, device: bool) -> Option<Ipv4Addr> {
+        if device && let Some(a) = self.pinned.get(node) {
+            return Some(*a);
+        }
         match self.by_node.get(node) {
             Some(a) if !device || derived_range(*a) => Some(*a),
             _ if device && !self.by_addr.contains_key(&derive(node)) => Some(derive(node)),
@@ -440,7 +476,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("vork-alias-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let me = [1u8; 16];
-        let mut a = Aliases::open(Some(&dir), &me);
+        let mut a = Aliases::open(Some(&dir), &me, derive(&me));
         assert_eq!(a.me, Ipv4Addr::new(198, 18, 1, 1));
         let n = [7u8; 16];
         let ip = a.of(&n, false).unwrap();
@@ -454,8 +490,14 @@ mod tests {
         assert_eq!(a.of(&twin, true).unwrap(), Ipv4Addr::new(198, 19, 0, 3));
         // Becoming a device moves a node from its local alias to its derived address.
         assert_eq!(a.of(&n, true).unwrap(), derive(&n));
-        let b = Aliases::open(Some(&dir), &me);
+        let b = Aliases::open(Some(&dir), &me, derive(&me));
         assert_eq!(b.node(Ipv4Addr::new(198, 19, 0, 2)), Some([8u8; 16]));
+        // The group's addresses win: the twin has the one it chose, everywhere.
+        let chosen = Ipv4Addr::new(198, 18, 9, 10);
+        a.pin(&[(twin, chosen)].into());
+        assert_eq!(a.of(&twin, true), Some(chosen));
+        assert_eq!(a.node(chosen), Some(twin));
+        assert_eq!(a.peek(&twin, true), Some(chosen));
         std::fs::remove_dir_all(dir).unwrap();
     }
 }

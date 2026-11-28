@@ -814,20 +814,33 @@ fn timers(tunn: &mut Tunn) -> Option<Vec<u8>> {
     }
 }
 
+/// This node's name, `.vork` label and IPv4 address in the owner's group
+/// (ADR-0030, `Links::name_self`). Devices that tell no address (nodes from
+/// before) keep their derived one, so it's taken. True if anything changed.
+fn name_in_group(links: &mut crate::links::Links, me: &Hash, name: &str, devices: &[Hash]) -> bool {
+    let implicit: HashSet<std::net::Ipv4Addr> = devices
+        .iter()
+        .filter(|d| *d != me)
+        .filter(|d| links.group.get(&hex::encode(d)).is_none_or(|m| m.named.ipv4.is_none()))
+        .map(crate::alias::derive)
+        .collect();
+    links.name_self(&hex::encode(me), name, crate::alias::derive(me), &implicit, crate::state::unix_now())
+}
+
 impl Node {
     pub async fn new(me: Identity, cfg: Config, state: State) -> anyhow::Result<Node> {
-        let aliases = crate::alias::Aliases::open(state.dir(), &me.hash());
-        let cfg_allow = cfg.allow.clone();
-        let std_sock = bind_socket(cfg.listen)?;
-        let send_sock = std_sock.try_clone()?;
-        let sock = Arc::new(UdpSocket::from_std(std_sock)?);
         let my_hash = me.hash();
         let mut links = crate::links::Links::open(state.dir());
         // The owner's group agrees with vork.toml (edited by hand, or from before groups).
         links.reconcile(&cfg.devices.iter().map(hex::encode).collect::<Vec<_>>(), crate::state::unix_now());
-        // Its own name and label in the group (ADR-0030), told to the devices.
-        links.name_self(&hex::encode(my_hash), &cfg.name, crate::state::unix_now());
+        // Its own name, label and IPv4 address in the group (ADR-0030), told to the devices.
+        name_in_group(&mut links, &my_hash, &cfg.name, &cfg.devices);
         links.save();
+        let aliases = crate::alias::Aliases::open(state.dir(), &my_hash, links.me.ipv4.unwrap_or_else(|| crate::alias::derive(&my_hash)));
+        let cfg_allow = cfg.allow.clone();
+        let std_sock = bind_socket(cfg.listen)?;
+        let send_sock = std_sock.try_clone()?;
+        let sock = Arc::new(UdpSocket::from_std(std_sock)?);
         let mut node = Node {
             my_hash,
             local: HashMap::new(),
@@ -916,6 +929,8 @@ impl Node {
             let me = node.me_arc.clone();
             node.add_local(me, &name, None);
         }
+        // The devices' IPv4 addresses as the group has them.
+        node.pin_device_addresses();
         Ok(node)
     }
 
@@ -2302,6 +2317,7 @@ impl Node {
     /// they're heard now or not.
     fn device_names_json(&self) -> serde_json::Value {
         let labels = self.device_labels();
+        let v4 = self.device_ipv4s();
         let map: serde_json::Map<String, serde_json::Value> = self
             .cfg
             .devices
@@ -2310,6 +2326,7 @@ impl Node {
                 (hex::encode(d), json!({
                     "name": self.device_name(d),
                     "dns": labels.get(d).map(|l| format!("{l}.{}", crate::dns::DOMAIN)),
+                    "ipv4": v4.get(d).map(|a| a.to_string()),
                 }))
             })
             .collect();
@@ -2325,12 +2342,46 @@ impl Node {
     /// This node's name and label in the group, as they are now: told to
     /// the other devices when they change or another device holds the label.
     fn name_self(&mut self) {
-        let me = hex::encode(self.my_hash);
-        let name = self.cfg.name.clone();
-        if self.links.name_self(&me, &name, crate::state::unix_now()) {
-            log(format!("this device is {}.{} for the owner's devices", self.links.me.label, crate::dns::DOMAIN));
+        let before = self.links.me.ipv4;
+        if name_in_group(&mut self.links, &self.my_hash, &self.cfg.name, &self.cfg.devices) {
+            log(format!(
+                "this device is {}.{} ({}) for the owner's devices",
+                self.links.me.label,
+                crate::dns::DOMAIN,
+                self.links.me.ipv4.map_or("-".into(), |a| a.to_string())
+            ));
             self.links.save();
         }
+        // Its own address moved (another device held it first): the
+        // interface takes the new one when the node starts again.
+        if before.is_some() && self.links.me.ipv4 != before && self.restart_at.is_none() {
+            log("this device's IPv4 address changed: restarting to take it");
+            self.restart_at = Some(Instant::now() + Duration::from_secs(2));
+        }
+        self.pin_device_addresses();
+    }
+
+    /// The owner's devices' IPv4 addresses, from the group: each the one it
+    /// chose (where two chose one, the first's), or its derived one when it
+    /// tells none (a node from before).
+    fn device_ipv4s(&self) -> HashMap<Hash, std::net::Ipv4Addr> {
+        let claims = self.links.ipv4_claims(&hex::encode(self.my_hash));
+        self.cfg
+            .devices
+            .iter()
+            .filter(|d| **d != self.my_hash)
+            .map(|d| {
+                let a = hex::encode(d);
+                let chosen = self.links.group.get(&a).and_then(|m| m.named.ipv4).filter(|v| claims.get(v) == Some(&a));
+                (*d, chosen.unwrap_or_else(|| crate::alias::derive(d)))
+            })
+            .collect()
+    }
+
+    /// The devices' addresses as the group has them, in the alias table.
+    fn pin_device_addresses(&mut self) {
+        let map = self.device_ipv4s();
+        self.aliases.pin(&map);
     }
 
     fn known_nodes(&self) -> Vec<serde_json::Value> {

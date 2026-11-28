@@ -648,7 +648,7 @@ function pDevices() {
     <div class="card">
       <div class="card-head"><div><h2>Your devices</h2><div class="sub">They reach this node's services and each other's; names resolve as <span class="mono">name.vork</span></div></div></div>
       ${devs.length ? `<table class="devtab"><thead><tr><th>Device</th><th>Connection</th><th>IPv4</th><th>Hostname</th><th class="num">RTT</th><th class="num">Traffic</th><th></th></tr></thead><tbody>
-      ${devs.map((a) => { const n = k[a], s = sess[a], nm = nameOf(a); const v4 = (n && n.ipv4) || derived4(a);
+      ${devs.map((a) => { const n = k[a], s = sess[a], nm = nameOf(a); const v4 = S.device_names?.[a]?.ipv4 || (n && n.ipv4) || derived4(a);
         // Its .vork name from the owner's group: the same whether it's online or not.
         const host = S.device_names?.[a]?.dns || (n && n.dns) || dnsName(nm, a);
         return `<tr><td><div class="row" style="gap:10px"><span class="dot ${alive(n) ? "ok" : "bad"}"></span><div><div class="name">${esc(nm)}</div><div class="muted small mono">${short(a)}${n?.exit ? ' · <span class="tag blue">exit</span>' : ""}</div></div></div></td>

@@ -8,7 +8,8 @@
 //! hasn't been answered yet waits in an outbox and is sent again until it is.
 
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::net::Ipv4Addr;
 use std::path::{Path, PathBuf};
 
 use crate::identity::Hash;
@@ -86,6 +87,34 @@ pub struct Named {
     pub label: String,
     #[serde(default, skip_serializing_if = "is_zero", rename = "named")]
     pub at: u64,
+    /// Its IPv4 address (ADR-0021), the same on every device: its derived
+    /// one, or the next free where another device held that first.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ipv4: Option<Ipv4Addr>,
+    /// When it chose that address (Unix seconds).
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub v4_at: u64,
+}
+
+impl Named {
+    /// How new this is: its name's or its address's time, the later.
+    fn fresh(&self) -> u64 {
+        self.at.max(self.v4_at)
+    }
+
+    /// Times from a clock far ahead held back to `now` and a little.
+    fn held_back(&self, now: u64) -> Named {
+        Named { at: self.at.min(now + SKEW), v4_at: self.v4_at.min(now + SKEW), ..self.clone() }
+    }
+}
+
+/// The first address from `from` up in `198.18.1.0`–`198.18.255.255` (the
+/// devices' range, ADR-0021) that isn't in `taken`.
+pub fn free_ipv4(from: Ipv4Addr, taken: &HashSet<Ipv4Addr>) -> Ipv4Addr {
+    let lo = u32::from(Ipv4Addr::new(198, 18, 1, 0));
+    let hi = u32::from(Ipv4Addr::new(198, 18, 255, 255));
+    let start = u32::from(from).clamp(lo, hi);
+    (start..=hi).chain(lo..start).map(Ipv4Addr::from).find(|a| a.octets()[3] != 0 && a.octets()[3] != 255 && !taken.contains(a)).unwrap_or(from)
 }
 
 fn is_zero(n: &u64) -> bool {
@@ -201,8 +230,9 @@ impl Links {
             let e = self.group.entry(a.clone()).or_default();
             let before = e.present();
             let mut new = Member { added: e.added.max(m.added.min(now + SKEW)), removed: e.removed.max(m.removed.min(now + SKEW)), named: e.named.clone() };
-            if m.named.at.min(now + SKEW) > e.named.at {
-                new.named = Named { at: m.named.at.min(now + SKEW), ..m.named.clone() };
+            let theirs = m.named.held_back(now);
+            if theirs.fresh() > e.named.fresh() {
+                new.named = theirs;
             }
             if new != *e {
                 *e = new;
@@ -219,9 +249,9 @@ impl Links {
     /// it speaks for itself, so this replaces an earlier one.
     pub fn heard_from(&mut self, address: &str, named: &Named, now: u64) {
         let Some(e) = self.group.get_mut(address) else { return };
-        let at = named.at.min(now + SKEW);
-        if at > e.named.at && !named.label.is_empty() {
-            e.named = Named { at, ..named.clone() };
+        let theirs = named.held_back(now);
+        if theirs.fresh() > e.named.fresh() && (!theirs.label.is_empty() || theirs.ipv4.is_some()) {
+            e.named = theirs;
             self.group_rev += 1;
         }
     }
@@ -229,48 +259,82 @@ impl Links {
     /// The labels the owner's devices (those present) hold, and who holds
     /// each: where two chose the same, the one that chose it first (then
     /// the lower address). This node's own is among them.
-    pub fn claims(&self, my_address: &str) -> std::collections::HashMap<String, String> {
+    pub fn claims(&self, my_address: &str) -> HashMap<String, String> {
         let mut all: Vec<(&str, u64, &str)> = self
-            .group
-            .iter()
-            .filter(|(a, m)| m.present() && !m.named.label.is_empty() && a.as_str() != my_address)
-            .map(|(a, m)| (m.named.label.as_str(), m.named.at, a.as_str()))
+            .others(my_address)
+            .filter(|(_, n)| !n.label.is_empty())
+            .map(|(a, n)| (n.label.as_str(), n.at, a))
             .collect();
         if !self.me.label.is_empty() {
             all.push((self.me.label.as_str(), self.me.at, my_address));
         }
         all.sort();
-        let mut out = std::collections::HashMap::new();
+        let mut out = HashMap::new();
         for (label, _, a) in all {
             out.entry(label.to_string()).or_insert_with(|| a.to_string());
         }
         out
     }
 
-    /// This node's own name, as it is now: when it changed (or never had a
-    /// label), or another device holds its label, it takes a free one.
-    /// True if it changed (the group is told).
-    pub fn name_self(&mut self, my_address: &str, name: &str, now: u64) -> bool {
+    /// The IPv4 addresses the owner's devices (those present) chose, and who
+    /// holds each, as for labels. This node's own is among them.
+    pub fn ipv4_claims(&self, my_address: &str) -> HashMap<Ipv4Addr, String> {
+        let mut all: Vec<(Ipv4Addr, u64, &str)> =
+            self.others(my_address).filter_map(|(a, n)| Some((n.ipv4?, n.v4_at, a))).collect();
+        if let Some(v4) = self.me.ipv4 {
+            all.push((v4, self.me.v4_at, my_address));
+        }
+        all.sort();
+        let mut out = HashMap::new();
+        for (v4, _, a) in all {
+            out.entry(v4).or_insert_with(|| a.to_string());
+        }
+        out
+    }
+
+    /// The other devices present, with what they said of themselves.
+    fn others<'a>(&'a self, my_address: &'a str) -> impl Iterator<Item = (&'a str, &'a Named)> + 'a {
+        self.group.iter().filter(move |(a, m)| m.present() && a.as_str() != my_address).map(|(a, m)| (a.as_str(), &m.named))
+    }
+
+    /// This node's own name and IPv4 address, as they are now: when its
+    /// name changed (or it never had a label), or another device holds its
+    /// label, it takes a free one; its IPv4 address is its `derived` one
+    /// unless another device holds that (or a device that tells none, a node
+    /// from before, derives it: `implicit`), then the next free. True if
+    /// anything changed (the group is told).
+    pub fn name_self(&mut self, my_address: &str, name: &str, derived: Ipv4Addr, implicit: &HashSet<Ipv4Addr>, now: u64) -> bool {
+        let mut changed = false;
+        // The label.
         let base = crate::dns::label(name);
         let lost = !self.me.label.is_empty() && self.claims(my_address).get(&self.me.label).is_some_and(|a| a != my_address);
-        if self.me.name == name && !self.me.label.is_empty() && !lost {
-            return false;
+        if self.me.name != name || lost || (self.me.label.is_empty() && !base.is_empty()) {
+            let label = if base.is_empty() {
+                String::new()
+            } else if self.me.name == name && !lost && !self.me.label.is_empty() {
+                self.me.label.clone()
+            } else {
+                // Free: not held by another device (this node's own old label is free to keep).
+                let taken: HashSet<String> = self.claims(my_address).into_iter().filter(|(_, a)| a != my_address).map(|(l, _)| l).collect();
+                free_label(&base, &taken)
+            };
+            self.me.name = name.to_string();
+            self.me.label = label;
+            self.me.at = now.max(self.me.at + 1);
+            changed = true;
         }
-        if base.is_empty() {
-            if self.me.name == name {
-                return false;
-            }
-            self.me = Named { name: name.to_string(), label: String::new(), at: now.max(self.me.at + 1) };
+        // The IPv4 address.
+        let held: HashSet<Ipv4Addr> =
+            self.ipv4_claims(my_address).into_iter().filter(|(_, a)| a != my_address).map(|(v, _)| v).chain(implicit.iter().copied()).collect();
+        if self.me.ipv4.is_none_or(|v| held.contains(&v)) {
+            self.me.ipv4 = Some(free_ipv4(derived, &held));
+            self.me.v4_at = now.max(self.me.v4_at + 1);
+            changed = true;
+        }
+        if changed {
             self.group_rev += 1;
-            return true;
         }
-        // Free: not held by another device (this node's own old label is free to keep).
-        let taken: std::collections::HashSet<String> =
-            self.claims(my_address).into_iter().filter(|(_, a)| a != my_address).map(|(l, _)| l).collect();
-        let label = if self.me.name == name && !lost && !self.me.label.is_empty() { self.me.label.clone() } else { free_label(&base, &taken) };
-        self.me = Named { name: name.to_string(), label, at: now.max(self.me.at + 1) };
-        self.group_rev += 1;
-        true
+        changed
     }
 
     /// Out of the owner's group (unlinked by one of its devices): nothing known any more.
@@ -306,6 +370,39 @@ mod tests {
     const A: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
     const B: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
     const C: &str = "cccccccccccccccccccccccccccccccc";
+
+    /// `name_self` with the address derived from `me`'s and no older devices.
+    fn name(l: &mut Links, me: &str, name: &str, now: u64) -> bool {
+        l.name_self(me, name, crate::alias::derive(&parse(me).unwrap()), &HashSet::new(), now)
+    }
+
+    #[test]
+    fn an_address_kept_and_one_derived_twice_put_right() {
+        // A and B derive the same address (their first two bytes match).
+        const A2: &str = "aaaa0000000000000000000000000000";
+        let mut a = Links::default();
+        a.mark(B, true, 10);
+        let mut b = Links::default();
+        b.mark(A2, true, 10);
+        let same = Ipv4Addr::new(198, 18, 170, 170);
+        assert!(a.name_self(A2, "a", same, &HashSet::new(), 100));
+        assert!(b.name_self(B, "b", same, &HashSet::new(), 150));
+        assert_eq!(a.me.ipv4, Some(same));
+        // B hears that A chose it first: B takes the next free one.
+        b.heard_from(A2, &a.me, 200);
+        assert!(b.name_self(B, "b", same, &HashSet::new(), 200));
+        assert_eq!(b.me.ipv4, Some(Ipv4Addr::new(198, 18, 170, 171)));
+        // Its label (chosen at 150) is untouched by the address's time.
+        assert_eq!(b.me.at, 150);
+        // A hears B's: nothing changes for A.
+        a.heard_from(B, &b.me, 200);
+        assert!(!a.name_self(A2, "a", same, &HashSet::new(), 300));
+        // A device from before derives it: a new one leaves it to that one.
+        let mut c = Links::default();
+        let held: HashSet<Ipv4Addr> = [same].into();
+        c.name_self(C, "c", same, &held, 400);
+        assert_eq!(c.me.ipv4, Some(Ipv4Addr::new(198, 18, 170, 171)));
+    }
 
     #[test]
     fn a_device_of_a_device_is_one_too() {
@@ -366,7 +463,7 @@ mod tests {
         // Two Home Assistants: the first takes the name, the second a number.
         let mut ha1 = Links::default();
         ha1.mark(C, true, 10); // the server
-        assert!(ha1.name_self(A, "Home Assistant", 100));
+        assert!(name(&mut ha1, A, "Home Assistant", 100));
         assert_eq!(ha1.me.label, "home-assistant");
         let mut server = Links::default();
         server.mark(A, true, 10);
@@ -375,11 +472,11 @@ mod tests {
         let mut ha2 = Links::default();
         ha2.mark(C, true, 20);
         ha2.merge(&server.group, &[B.into(), C.into()], 200);
-        assert!(ha2.name_self(B, "Home Assistant", 200));
+        assert!(name(&mut ha2, B, "Home Assistant", 200));
         assert_eq!(ha2.me.label, "home-assistant-2");
         server.heard_from(B, &ha2.me, 200);
         // Heard again unchanged: nothing new to tell.
-        assert!(!ha2.name_self(B, "Home Assistant", 300));
+        assert!(!name(&mut ha2, B, "Home Assistant", 300));
         // Whoever is offline, the names held stay as they are.
         assert_eq!(server.group[A].named.label, "home-assistant");
         assert_eq!(server.group[B].named.label, "home-assistant-2");
@@ -395,24 +492,24 @@ mod tests {
     fn a_label_chosen_twice_goes_to_the_first() {
         let mut a = Links::default();
         a.mark(B, true, 10);
-        a.name_self(A, "pc", 100);
+        name(&mut a, A, "pc", 100);
         let mut b = Links::default();
         b.mark(A, true, 10);
-        b.name_self(B, "pc", 150); // chose before it heard of A's
+        name(&mut b, B, "pc", 150); // chose before it heard of A's
         b.heard_from(A, &a.me, 200);
         // B chose later: it takes another.
-        assert!(b.name_self(B, "pc", 200));
+        assert!(name(&mut b, B, "pc", 200));
         assert_eq!(b.me.label, "pc-2");
         a.heard_from(B, &b.me, 200);
-        assert!(!a.name_self(A, "pc", 300));
+        assert!(!name(&mut a, A, "pc", 300));
         assert_eq!(a.me.label, "pc");
     }
 
     #[test]
     fn renamed_takes_a_new_label_and_frees_the_old() {
         let mut l = Links::default();
-        l.name_self(A, "laptop", 100);
-        assert!(l.name_self(A, "work laptop", 200));
+        name(&mut l, A, "laptop", 100);
+        assert!(name(&mut l, A, "work laptop", 200));
         assert_eq!(l.me.label, "work-laptop");
         assert!(!l.claims(A).contains_key("laptop"));
     }
@@ -421,7 +518,7 @@ mod tests {
     fn older_nodes_read_the_group_and_newer_read_theirs() {
         let mut l = Links::default();
         l.mark(B, true, 100);
-        l.group.get_mut(B).unwrap().named = Named { name: "Phone".into(), label: "phone".into(), at: 100 };
+        l.group.get_mut(B).unwrap().named = Named { name: "Phone".into(), label: "phone".into(), at: 100, ipv4: Some(Ipv4Addr::new(198, 18, 7, 8)), v4_at: 100 };
         let j = serde_json::to_string(&l.group).unwrap();
         #[derive(serde::Deserialize)]
         struct Old {

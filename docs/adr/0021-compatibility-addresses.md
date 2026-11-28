@@ -28,3 +28,6 @@ Implemented in part (ADR-0025's addendum). The owner's **devices** don't get loc
 
 ## Addendum (2026-11-20): Haiku, IPv4 only
 Haiku's network has no IPv6, and its tunnel driver (`tun = "tun/0"`: `ifconfig tun/0 up` makes `/dev/tun/0`, plain IP packets) takes IPv4 only. There the interface carries the node's derived IPv4 address and the devices' range, and everything that arrives over the sessions (IPv6, always) is given to it as IPv4; programs reach devices at their 198.18 addresses. `.vork` names wait for a resolver Haiku can ask over IPv4.
+
+## Addendum (2026-11-28): devices' addresses agreed in the owner's group
+Two devices deriving the same address no longer leave the second a local alias that differs from machine to machine: each device chooses its address (its derived one, or the next free where another device held that first) and tells the others in the owner's group (ADR-0030, its addendum of this date). Every device uses the group's addresses for the owner's devices, and a device's own interface carries the one it chose.
