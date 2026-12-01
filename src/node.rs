@@ -451,6 +451,10 @@ pub struct Config {
     /// Where names outside `.vork` are asked (when this node is the system's
     /// resolver, as on Android): the network's own servers.
     pub dns_upstream: Vec<SocketAddr>,
+    /// Linux: `.vork` in the machine's resolver (systemd-resolved, else the
+    /// node first in /etc/resolv.conf); false leaves it alone.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    pub system_dns: bool,
     /// Self-updating (ADR-0028): trusted release keys, the node releases come
     /// from, the release this node serves.
     pub update_keys: Vec<[u8; 32]>,
@@ -575,6 +579,9 @@ pub struct Node {
     /// Linux, using an exit node: whether its routes are in place.
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     exit_on: bool,
+    /// Linux without systemd-resolved: the node first in /etc/resolv.conf.
+    #[cfg(target_os = "linux")]
+    system_names: Option<crate::sysdns::SystemNames>,
     /// At an exit node: whether the system forwards the clients' IPv4 with
     /// NAT (Linux); else, and for IPv6 always, the node's own stack does.
     exit_kernel: bool,
@@ -882,6 +889,8 @@ impl Node {
             tun: None,
             exit_routed: None,
             exit_on: false,
+            #[cfg(target_os = "linux")]
+            system_names: None,
             exit_kernel: false,
             exit_stack: None,
             exit_from: HashMap::new(),
@@ -1103,7 +1112,9 @@ impl Node {
             match crate::tun::Tun::open(&name, addr, self.aliases.me, crate::tun::MTU) {
                 Ok(t) => {
                     log(format!("interface {} up: this node is {addr}", t.name));
-                    crate::dns::register(&t.name);
+                    if let Err(why) = crate::dns::register(&t.name) {
+                        self.take_system_names(&why);
+                    }
                     // What a run that didn't end cleanly left of an exit's routes.
                     #[cfg(target_os = "linux")]
                     crate::tun::exit_routes(&t.name, false);
@@ -1281,7 +1292,7 @@ impl Node {
                 }
                 _ = async { match stop.as_mut() { Some(s) => { let _ = s.changed().await; } None => std::future::pending().await } } => {
                     let _ = stop_tx.send(true);
-                    self.exit_routes_off();
+                    self.system_off();
                     if let Some(m) = mapper {
                         let _ = tokio::time::timeout(Duration::from_secs(3), m).await;
                     }
@@ -1304,7 +1315,7 @@ impl Node {
                     #[cfg(not(any(unix, windows)))]
                     std::future::pending::<()>().await;
                 } => {
-                    self.exit_routes_off();
+                    self.system_off();
                     self.remember_neighbors();
                     self.reach.save();
                     let _ = stop_tx.send(true);
@@ -1377,6 +1388,7 @@ impl Node {
                             self.choose_exit();
                         }
                         self.exit_routes_sync();
+                        self.check_system_names();
                         // An exit whose IPv6 came or went (another network): said in its next announce.
                         if self.cfg.exit {
                             let v6 = crate::netstack::has_ipv6();
@@ -1389,7 +1401,7 @@ impl Node {
                     self.exit_dns_late();
                     if self.restart_at.is_some_and(|t| Instant::now() >= t) {
                         log("restarting, as asked");
-                        self.exit_routes_off();
+                        self.system_off();
                         self.remember_neighbors();
                         self.reach.save();
                         // A non-zero exit: the service (systemd, Windows' recovery, Docker) starts it again.
@@ -2061,7 +2073,7 @@ impl Node {
         if self.exit_up() {
             return self.dns_via_exit(q);
         }
-        let upstream = self.cfg.dns_upstream.clone();
+        let upstream = self.upstream();
         if upstream.is_empty() {
             return tun.send(&reply(&q, &answer(&q.msg, end, qtype, REFUSED, None)));
         }
@@ -2160,8 +2172,13 @@ impl Node {
         }
     }
 
-    /// The exit's routes taken away now (the node stopping or restarting).
-    fn exit_routes_off(&mut self) {
+    /// The exit's routes taken away now (the node stopping or restarting),
+    /// and the machine's resolver given back.
+    fn system_off(&mut self) {
+        #[cfg(target_os = "linux")]
+        if let Some(s) = self.system_names.take() {
+            s.restore();
+        }
         #[cfg(target_os = "linux")]
         if std::mem::take(&mut self.exit_on) {
             if let Some(tun) = &self.tun {
@@ -2174,6 +2191,50 @@ impl Node {
                 crate::tun::exit_routes(tun.index, None);
             }
         }
+    }
+
+    /// Linux without systemd-resolved to send `.vork` here: the node first in
+    /// /etc/resolv.conf (sysdns.rs), unless `dns = "off"`.
+    #[allow(unused_variables)]
+    fn take_system_names(&mut self, why: &str) {
+        #[cfg(target_os = "linux")]
+        {
+            let addr = crate::dns::ADDR;
+            let Some(state) = self.state.dir().filter(|_| self.cfg.system_dns) else {
+                return log(format!("names: {why}; point .vork at {addr} yourself"));
+            };
+            match crate::sysdns::SystemNames::take(state) {
+                Ok(s) => {
+                    log(format!("names: {why}: .vork asked of {addr} first in /etc/resolv.conf, other names passed on to {}", crate::sysdns::list(&s.upstream)));
+                    self.system_names = Some(s);
+                }
+                Err(e) => log(format!("names: {why}, and {e}; point .vork at {addr} yourself")),
+            }
+        }
+    }
+
+    /// The node's place in /etc/resolv.conf kept (every few seconds).
+    fn check_system_names(&mut self) {
+        #[cfg(target_os = "linux")]
+        if let Some(s) = self.system_names.as_mut() {
+            let (keep, msg) = s.check();
+            if let Some(m) = msg {
+                log(m);
+            }
+            if !keep {
+                self.system_names = None;
+            }
+        }
+    }
+
+    /// Where names outside `.vork` are passed on: the app's list (Android),
+    /// else the machine's servers the node took the resolver from.
+    fn upstream(&self) -> Vec<SocketAddr> {
+        #[cfg(target_os = "linux")]
+        if self.cfg.dns_upstream.is_empty() {
+            return self.system_names.as_ref().map(|s| s.upstream.clone()).unwrap_or_default();
+        }
+        self.cfg.dns_upstream.clone()
     }
 
     /// Whether the chosen exit node can be used now: a session to it with a
@@ -2212,7 +2273,7 @@ impl Node {
         let late: Vec<u16> = self.exit_dns.iter().filter(|(_, (_, t))| t.elapsed() > Duration::from_secs(2)).map(|(p, _)| *p).collect();
         for p in late {
             let Some((q, _)) = self.exit_dns.remove(&p) else { continue };
-            let (Some(tun), upstream) = (self.tun.clone(), self.cfg.dns_upstream.clone()) else { continue };
+            let (Some(tun), upstream) = (self.tun.clone(), self.upstream()) else { continue };
             if upstream.is_empty() {
                 continue;
             }
@@ -3078,7 +3139,7 @@ impl Node {
         let (Some(state), Ok(exe)) = (self.state.dir().map(|d| d.to_path_buf()), std::env::current_exe()) else { return };
         let restart = |node: &mut Node, what: String| {
             node.update_note(what);
-            node.exit_routes_off();
+            node.system_off();
             node.remember_neighbors();
             node.reach.save();
             // A non-zero exit: systemd (Restart=on-failure) and Windows' recovery start it again.

@@ -173,20 +173,21 @@ pub async fn forward(upstream: Vec<SocketAddr>, msg: Vec<u8>) -> Option<Vec<u8>>
 }
 
 /// Tells the system's resolver to ask this node about `.vork` (Linux:
-/// systemd-resolved; Windows: a name resolution policy rule).
-pub fn register(interface: &str) {
+/// systemd-resolved; Windows: a name resolution policy rule). Linux: Err
+/// (why) where systemd-resolved didn't take it.
+pub fn register(interface: &str) -> Result<(), String> {
     #[cfg(target_os = "linux")]
     {
         let run = |args: &[&str]| std::process::Command::new("resolvectl").args(args).output();
         match run(&["dns", interface, &ADDR.to_string()]).and_then(|o| {
             if o.status.success() { run(&["domain", interface, "~vork"]) } else { Ok(o) }
         }) {
-            Ok(o) if o.status.success() => crate::node::log(format!("names: .vork asked of {ADDR} (systemd-resolved)")),
-            Ok(o) => crate::node::log(format!(
-                "names: systemd-resolved didn't take .vork ({}); point .vork at {ADDR} yourself",
-                String::from_utf8_lossy(&o.stderr).trim()
-            )),
-            Err(_) => crate::node::log(format!("names: no systemd-resolved here; point .vork at {ADDR} to use them")),
+            Ok(o) if o.status.success() => {
+                crate::node::log(format!("names: .vork asked of {ADDR} (systemd-resolved)"));
+                Ok(())
+            }
+            Ok(o) => Err(format!("systemd-resolved didn't take .vork ({})", String::from_utf8_lossy(&o.stderr).trim())),
+            Err(_) => Err("no systemd-resolved here".to_string()),
         }
     }
     #[cfg(windows)]
@@ -202,9 +203,13 @@ pub fn register(interface: &str) {
             .status()
             .is_ok_and(|s| s.success());
         crate::node::log(if ok { format!("names: .vork asked of {ADDR}") } else { "names: couldn't add the .vork rule".to_string() });
+        Ok(())
     }
     #[cfg(not(any(target_os = "linux", windows)))]
-    let _ = interface;
+    {
+        let _ = interface;
+        Ok(())
+    }
 }
 
 #[cfg(test)]

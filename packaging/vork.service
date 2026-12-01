@@ -21,6 +21,10 @@ Wants=network-online.target
 ExecStartPre=-+/usr/local/bin/vork update-install --config /etc/vork/vork.toml
 Environment=VORK_UPDATE_HOOK=1
 ExecStart=/usr/local/bin/vork run --config /etc/vork/vork.toml
+# Without systemd-resolved the node goes first in /etc/resolv.conf for .vork
+# names and puts the machine's file back when it stops; this does it after a
+# node that didn't stop cleanly.
+ExecStopPost=-+/usr/local/bin/vork dns-restore --config /etc/vork/vork.toml
 Restart=on-failure
 RestartSec=3
 KillSignal=SIGINT
@@ -33,8 +37,9 @@ StateDirectoryMode=0755
 CapabilityBoundingSet=CAP_NET_ADMIN
 NoNewPrivileges=yes
 ProtectSystem=strict
-# The dashboard and `vork set` change the config.
-ReadWritePaths=/etc/vork
+# The dashboard and `vork set` change the config; /etc/resolv.conf as above
+# (written in place, as DHCP clients do).
+ReadWritePaths=/etc/vork -/etc/resolv.conf
 ProtectHome=yes
 PrivateTmp=yes
 ProtectKernelTunables=yes

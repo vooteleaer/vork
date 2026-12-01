@@ -30,6 +30,9 @@ pub struct FileConfig {
     pub bootstrap: Option<bool>,
     /// The TUN interface to create (M2): programs reach other nodes at `fd…` addresses.
     pub tun: Option<String>,
+    /// `.vork` names in the machine's resolver: "auto" (systemd-resolved,
+    /// else the node first in /etc/resolv.conf) or "off".
+    pub dns: Option<String>,
     /// This node's name, announced (default: the machine's name).
     pub name: Option<String>,
     /// The web dashboard's address (`0.0.0.0:8742`): off when missing.
@@ -184,6 +187,11 @@ devices = []
 # An interface for ordinary programs (Linux; needs CAP_NET_ADMIN): this node
 # is fd<its address> there, and every node it knows is fd<theirs>.
 # tun = "vork0"
+# With it, .vork names work for every program: systemd-resolved asks the node
+# for them; without it, the node goes first in /etc/resolv.conf, passes other
+# names on to the servers there, and puts the file back when it stops.
+# "off" leaves the machine's resolver alone.
+# dns = "auto"
 
 # Ask the router to open a port to this node (UPnP, then PCP/NAT-PMP). Any
 # free outside port will do: others learn where they reached it.

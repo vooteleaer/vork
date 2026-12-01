@@ -160,7 +160,7 @@ exit_via = "auto"        # the fastest of your devices that offers itself as an 
 
 or **Automatic** on the dashboard's Exit node page (the Android app has the same page). Windows, Linux and Android then send all their internet traffic and name lookups through the exit while it answers; your local network (other devices at home, a printer) stays reachable directly. If the exit stops answering, your device goes back to its normal connection instead of cutting you off. By default, devices using the exit reach the internet only, not the exit's home network. `exit_lan = true` on the exit lets them in there too.
 
-Any of Linux, Windows and Android can be an exit. On Linux the system forwards IPv4 with NAT; elsewhere (and for IPv6 everywhere) the node opens each connection again from the exit itself, so nothing has to be set up on it. IPv6 goes through an exit that has IPv6 internet of its own; with one that doesn't, devices keep to IPv4 while they use it. A Linux device using an exit needs systemd-resolved for its names to go through the exit too.
+Any of Linux, Windows and Android can be an exit. On Linux the system forwards IPv4 with NAT; elsewhere (and for IPv6 everywhere) the node opens each connection again from the exit itself, so nothing has to be set up on it. IPv6 goes through an exit that has IPv6 internet of its own; with one that doesn't, devices keep to IPv4 while they use it. A Linux device's names go through the exit too (through systemd-resolved where it has it, else the node goes first in `/etc/resolv.conf`).
 
 ## The firewall
 

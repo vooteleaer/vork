@@ -147,11 +147,14 @@ pub fn system_resolvers() -> Vec<std::net::SocketAddr> {
     out
 }
 
+/// The servers a resolv.conf names, the node's own resolver left out (where
+/// the node is first in the machine's file, sysdns.rs).
 #[cfg_attr(windows, allow(dead_code))]
-fn resolvers_in(text: &str) -> Vec<std::net::SocketAddr> {
+pub fn resolvers_in(text: &str) -> Vec<std::net::SocketAddr> {
     text.lines()
         .filter_map(|l| l.trim().strip_prefix("nameserver"))
         .filter_map(|a| a.trim().parse::<std::net::IpAddr>().ok())
+        .filter(|ip| *ip != std::net::IpAddr::V6(crate::dns::ADDR))
         .map(|ip| std::net::SocketAddr::new(ip, 53))
         .take(3)
         .collect()

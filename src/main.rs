@@ -15,6 +15,8 @@ mod state;
 mod stream;
 mod tun;
 mod dns;
+#[cfg(target_os = "linux")]
+mod sysdns;
 mod alias;
 mod bootstrap;
 mod exit;
@@ -119,6 +121,12 @@ enum Cmd {
     /// Put a downloaded, checked update in place of this binary (the service's
     /// start step on Linux, with the rights to replace it).
     UpdateInstall {
+        #[arg(long)]
+        config: Option<PathBuf>,
+    },
+    /// Put the machine's own /etc/resolv.conf back if the node's is still
+    /// there (the Linux service's stop step, after a node that didn't stop cleanly).
+    DnsRestore {
         #[arg(long)]
         config: Option<PathBuf>,
     },
@@ -360,6 +368,11 @@ pub fn settings(a: RunArgs) -> Result<Settings> {
         tun: file.tun.clone().filter(|t| !t.is_empty()),
         config_path,
         dns_upstream: Vec::new(),
+        system_dns: match file.dns.as_deref().unwrap_or("auto") {
+            "auto" => true,
+            "off" => false,
+            d => bail!("dns must be auto or off, not {d}"),
+        },
         web_cert: match (&file.web_cert, &file.web_key) {
             (Some(c), Some(k)) => Some((c.clone(), k.clone())),
             (None, None) => None,
@@ -517,7 +530,7 @@ fn print_status(v: &serde_json::Value) {
 /// The network's own commands; everything else belongs to storage.
 const NETWORK_COMMANDS: &[&str] = &[
     "init", "keygen", "show", "run", "status", "service", "service-run", "help", "-h", "--help", "-V", "--version",
-    "link", "link-code", "requests", "allow", "dismiss", "unlink", "web-link", "version", "update", "update-install", "release",
+    "link", "link-code", "requests", "allow", "dismiss", "unlink", "web-link", "version", "update", "update-install", "dns-restore", "release",
 ];
 
 /// Whether `vork ARGS` is a storage command. `status` is both: on its own
@@ -688,6 +701,17 @@ async fn network_main() -> Result<()> {
                 Some(b) => println!("build {b} put in place of {} (the old one kept as .previous)", exe.display()),
                 None => println!("no update waiting"),
             }
+        }
+        Cmd::DnsRestore { config } => {
+            let s = settings(RunArgs { config, ..Default::default() })?;
+            let state = s.state.context("no state directory")?;
+            #[cfg(target_os = "linux")]
+            match sysdns::restore_at(&state).map_err(|e| anyhow::anyhow!(e))? {
+                true => println!("/etc/resolv.conf put back"),
+                false => println!("/etc/resolv.conf isn't the node's; left as it is"),
+            }
+            #[cfg(not(target_os = "linux"))]
+            let _ = state;
         }
         Cmd::Release { action } => match action {
             ReleaseAction::Keygen { path } => {
