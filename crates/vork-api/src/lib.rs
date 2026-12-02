@@ -358,8 +358,8 @@ pub fn endpoint_for(state: Option<&std::path::Path>, port: u16) -> Option<String
     }
 }
 
-/// Where an application looks for the machine's node: `$VORK_API`, else the
-/// system node's endpoint, else the user's.
+/// Where an application looks for the machine's node: `$VORK_API`, else (on
+/// Haiku) the vork package's, else the system node's endpoint, else the user's.
 pub fn default_endpoint() -> String {
     if let Ok(e) = std::env::var("VORK_API") {
         return e;
@@ -370,6 +370,9 @@ pub fn default_endpoint() -> String {
     }
     #[cfg(unix)]
     {
+        if let Some(own) = haiku_node("api.sock") {
+            return own;
+        }
         let system = "/var/lib/vork/api.sock";
         if std::path::Path::new(system).exists() {
             return system.to_string();
@@ -380,6 +383,17 @@ pub fn default_endpoint() -> String {
             .unwrap_or_else(|| ".".into());
         state.join("vork/api.sock").to_string_lossy().into_owned()
     }
+}
+
+/// Haiku: the vork package's node, the user's own, keeps its state in
+/// `~/config/settings/vork/state`.
+#[cfg(unix)]
+fn haiku_node(sock: &str) -> Option<String> {
+    if !cfg!(target_os = "haiku") {
+        return None;
+    }
+    let p = std::path::PathBuf::from(std::env::var_os("HOME")?).join("config/settings/vork/state").join(sock);
+    p.exists().then(|| p.to_string_lossy().into_owned())
 }
 
 /// The Windows system node's UDP port, which names its pipes: its
@@ -415,6 +429,9 @@ pub fn default_control_endpoint() -> String {
     }
     #[cfg(unix)]
     {
+        if let Some(own) = haiku_node("control.sock") {
+            return own;
+        }
         let system = "/var/lib/vork/control.sock";
         if std::path::Path::new(system).exists() {
             return system.to_string();
