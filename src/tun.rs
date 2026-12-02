@@ -478,6 +478,8 @@ mod haiku_tun {
         pub name: String,
     }
 
+    /// Haiku's own tool, by its full path: a login job (the package's) runs
+    /// the node without /bin on its PATH.
     fn ifconfig(prog: &str, args: &[&str]) -> anyhow::Result<()> {
         let out = std::process::Command::new(prog).args(args).output().map_err(|e| anyhow::anyhow!("{prog} {}: {e}", args.join(" ")))?;
         if !out.status.success() {
@@ -489,12 +491,12 @@ mod haiku_tun {
     impl Tun {
         pub fn open(name: &str, _addr: Ipv6Addr, v4: std::net::Ipv4Addr, mtu: u16) -> anyhow::Result<Tun> {
             super::V6.store(false, std::sync::atomic::Ordering::Relaxed);
-            ifconfig("ifconfig", &[name, "up"])?;
+            ifconfig("/bin/ifconfig", &[name, "up"])?;
             let path = format!("/dev/{name}");
             let file = std::fs::OpenOptions::new().read(true).write(true).open(&path).map_err(|e| anyhow::anyhow!("{path}: {e}"))?;
-            ifconfig("ifconfig", &[name, "inet", &v4.to_string(), "255.255.255.255", "mtu", &mtu.to_string(), "up"])?;
+            ifconfig("/bin/ifconfig", &[name, "inet", &v4.to_string(), "255.255.255.255", "mtu", &mtu.to_string(), "up"])?;
             // The devices' range (ADR-0021); already there from an earlier run: fine.
-            let _ = ifconfig("route", &["add", name, "inet", &crate::alias::NET.to_string(), "netmask", "255.254.0.0"]);
+            let _ = ifconfig("/bin/route", &["add", name, "inet", &crate::alias::NET.to_string(), "netmask", "255.254.0.0"]);
             super::V4.store(true, std::sync::atomic::Ordering::Relaxed);
             crate::node::log(format!("IPv4 aliases in {}/{}: this node is {v4} (Haiku: IPv4 only)", crate::alias::NET, crate::alias::PREFIX));
             let (tx, rx) = tokio::sync::mpsc::channel(1024);
