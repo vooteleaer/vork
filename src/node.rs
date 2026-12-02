@@ -579,8 +579,8 @@ pub struct Node {
     /// Linux, using an exit node: whether its routes are in place.
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     exit_on: bool,
-    /// Linux without systemd-resolved: the node first in /etc/resolv.conf.
-    #[cfg(target_os = "linux")]
+    /// Linux without systemd-resolved, and Haiku: the node first in resolv.conf.
+    #[cfg(any(target_os = "linux", target_os = "haiku"))]
     system_names: Option<crate::sysdns::SystemNames>,
     /// At an exit node: whether the system forwards the clients' IPv4 with
     /// NAT (Linux); else, and for IPv6 always, the node's own stack does.
@@ -889,7 +889,7 @@ impl Node {
             tun: None,
             exit_routed: None,
             exit_on: false,
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", target_os = "haiku"))]
             system_names: None,
             exit_kernel: false,
             exit_stack: None,
@@ -2051,8 +2051,10 @@ impl Node {
                 if qtype == A {
                     let device = h == self.my_hash || self.is_device(&h);
                     self.aliases.of(&h, device).map(Into::into)
-                } else {
+                } else if crate::tun::V6.load(std::sync::atomic::Ordering::Relaxed) {
                     Some(crate::tun::overlay(&h).into())
+                } else {
+                    None // an interface without IPv6 (Haiku): the name, but no IPv6 address
                 }
             });
             let key = (name.clone(), qtype);
@@ -2175,7 +2177,7 @@ impl Node {
     /// The exit's routes taken away now (the node stopping or restarting),
     /// and the machine's resolver given back.
     fn system_off(&mut self) {
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "haiku"))]
         if let Some(s) = self.system_names.take() {
             s.restore();
         }
@@ -2193,19 +2195,19 @@ impl Node {
         }
     }
 
-    /// Linux without systemd-resolved to send `.vork` here: the node first in
-    /// /etc/resolv.conf (sysdns.rs), unless `dns = "off"`.
+    /// Linux without systemd-resolved to send `.vork` here, and Haiku: the
+    /// node first in the machine's resolv.conf (sysdns.rs), unless `dns = "off"`.
     #[allow(unused_variables)]
     fn take_system_names(&mut self, why: &str) {
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "haiku"))]
         {
-            let addr = crate::dns::ADDR;
+            let addr = crate::sysdns::server();
             let Some(state) = self.state.dir().filter(|_| self.cfg.system_dns) else {
                 return log(format!("names: {why}; point .vork at {addr} yourself"));
             };
             match crate::sysdns::SystemNames::take(state) {
                 Ok(s) => {
-                    log(format!("names: {why}: .vork asked of {addr} first in /etc/resolv.conf, other names passed on to {}", crate::sysdns::list(&s.upstream)));
+                    log(format!("names: {why}: .vork asked of {addr} first in the machine's resolv.conf, other names passed on to {}", crate::sysdns::list(&s.upstream)));
                     self.system_names = Some(s);
                 }
                 Err(e) => log(format!("names: {why}, and {e}; point .vork at {addr} yourself")),
@@ -2215,7 +2217,7 @@ impl Node {
 
     /// The node's place in /etc/resolv.conf kept (every few seconds).
     fn check_system_names(&mut self) {
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "haiku"))]
         if let Some(s) = self.system_names.as_mut() {
             let (keep, msg) = s.check();
             if let Some(m) = msg {
@@ -2230,7 +2232,7 @@ impl Node {
     /// Where names outside `.vork` are passed on: the app's list (Android),
     /// else the machine's servers the node took the resolver from.
     fn upstream(&self) -> Vec<SocketAddr> {
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "haiku"))]
         if self.cfg.dns_upstream.is_empty() {
             return self.system_names.as_ref().map(|s| s.upstream.clone()).unwrap_or_default();
         }
@@ -3410,6 +3412,10 @@ impl Node {
                 }
             }
             return;
+        }
+        // Names asked over IPv4 (Haiku, whose interface has no IPv6).
+        if let Some(q) = crate::dns::query_in(p) {
+            return self.on_dns(q);
         }
         if !crate::alias::in_range(dst) || crate::exit::in_range(dst) {
             // To the internet: through the exit node, if one is chosen.

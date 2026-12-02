@@ -15,7 +15,7 @@ mod state;
 mod stream;
 mod tun;
 mod dns;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "haiku"))]
 mod sysdns;
 mod alias;
 mod bootstrap;
@@ -124,8 +124,8 @@ enum Cmd {
         #[arg(long)]
         config: Option<PathBuf>,
     },
-    /// Put the machine's own /etc/resolv.conf back if the node's is still
-    /// there (the Linux service's stop step, after a node that didn't stop cleanly).
+    /// Put the machine's own resolv.conf back if the node's is still there
+    /// (the Linux service's stop step, after a node that didn't stop cleanly).
     DnsRestore {
         #[arg(long)]
         config: Option<PathBuf>,
@@ -705,12 +705,12 @@ async fn network_main() -> Result<()> {
         Cmd::DnsRestore { config } => {
             let s = settings(RunArgs { config, ..Default::default() })?;
             let state = s.state.context("no state directory")?;
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", target_os = "haiku"))]
             match sysdns::restore_at(&state).map_err(|e| anyhow::anyhow!(e))? {
-                true => println!("/etc/resolv.conf put back"),
-                false => println!("/etc/resolv.conf isn't the node's; left as it is"),
+                true => println!("the machine's resolv.conf put back"),
+                false => println!("the machine's resolv.conf isn't the node's; left as it is"),
             }
-            #[cfg(not(target_os = "linux"))]
+            #[cfg(not(any(target_os = "linux", target_os = "haiku")))]
             let _ = state;
         }
         Cmd::Release { action } => match action {

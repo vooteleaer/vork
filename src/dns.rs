@@ -12,6 +12,10 @@ use std::time::Duration;
 
 /// The resolver's address.
 pub const ADDR: Ipv6Addr = Ipv6Addr::new(0xfd00, 0, 0, 0, 0, 0, 0, 0x53);
+/// Its IPv4 address, for systems whose interface is IPv4 only (Haiku): in
+/// the devices' range, routed to the interface, in `198.18.0.x`, which no
+/// device has (ADR-0021).
+pub const ADDR4: std::net::Ipv4Addr = std::net::Ipv4Addr::new(198, 18, 0, 53);
 /// The domain.
 pub const DOMAIN: &str = "vork";
 /// How long answers may be kept.
@@ -43,14 +47,23 @@ pub fn label(name: &str) -> String {
 
 /// A DNS query that came through the interface.
 pub struct Query {
-    pub from: Ipv6Addr,
+    pub from: std::net::IpAddr,
     pub port: u16,
     /// The DNS message.
     pub msg: Vec<u8>,
 }
 
-/// The query in an IPv6 packet for the resolver (UDP to `fd00::53` port 53).
+/// The query in a packet for the resolver: UDP to `fd00::53` port 53, or
+/// over IPv4 to `198.18.0.53`.
 pub fn query_in(p: &[u8]) -> Option<Query> {
+    if p.first().is_some_and(|b| b >> 4 == 4) {
+        let (sport, dport, msg) = crate::exit::udp4_parts(p)?;
+        if dport != 53 || p[16..20] != ADDR4.octets() {
+            return None;
+        }
+        let from = std::net::Ipv4Addr::new(p[12], p[13], p[14], p[15]);
+        return Some(Query { from: from.into(), port: sport, msg: msg.to_vec() });
+    }
     if p.len() < 48 || p[0] >> 4 != 6 || p[6] != 17 || p[24..40] != ADDR.octets() {
         return None;
     }
@@ -59,7 +72,7 @@ pub fn query_in(p: &[u8]) -> Option<Query> {
         return None;
     }
     let from = Ipv6Addr::from(<[u8; 16]>::try_from(&p[8..24]).unwrap());
-    Some(Query { from, port: u16::from_be_bytes([p[40], p[41]]), msg: p[48..40 + len].to_vec() })
+    Some(Query { from: from.into(), port: u16::from_be_bytes([p[40], p[41]]), msg: p[48..40 + len].to_vec() })
 }
 
 /// The question of a DNS message: its name (lower case, no trailing dot),
@@ -120,15 +133,20 @@ pub fn answer(msg: &[u8], end: usize, qtype: u16, rcode: u8, addr: Option<std::n
     out
 }
 
-/// A reply packet: UDP from the resolver to whoever asked.
+/// A reply packet: UDP from the resolver to whoever asked, over the IP
+/// version they asked over.
 pub fn reply(to: &Query, msg: &[u8]) -> Vec<u8> {
+    let from = match to.from {
+        std::net::IpAddr::V4(v4) => return crate::exit::udp4(ADDR4, 53, v4, to.port, msg),
+        std::net::IpAddr::V6(v6) => v6,
+    };
     let len = (8 + msg.len()) as u16;
     let mut p = Vec::with_capacity(40 + len as usize);
     p.extend_from_slice(&[0x60, 0, 0, 0]);
     p.extend_from_slice(&len.to_be_bytes());
     p.extend_from_slice(&[17, 64]);
     p.extend_from_slice(&ADDR.octets());
-    p.extend_from_slice(&to.from.octets());
+    p.extend_from_slice(&from.octets());
     p.extend_from_slice(&53u16.to_be_bytes());
     p.extend_from_slice(&to.port.to_be_bytes());
     p.extend_from_slice(&len.to_be_bytes());
@@ -205,7 +223,14 @@ pub fn register(interface: &str) -> Result<(), String> {
         crate::node::log(if ok { format!("names: .vork asked of {ADDR}") } else { "names: couldn't add the .vork rule".to_string() });
         Ok(())
     }
-    #[cfg(not(any(target_os = "linux", windows)))]
+    // Haiku's resolver asks every name of the same servers: the node goes
+    // first among them (sysdns.rs), at its IPv4 address.
+    #[cfg(target_os = "haiku")]
+    {
+        let _ = interface;
+        Err("Haiku sends no single domain anywhere".to_string())
+    }
+    #[cfg(not(any(target_os = "linux", windows, target_os = "haiku")))]
     {
         let _ = interface;
         Ok(())
@@ -226,7 +251,7 @@ mod tests {
         msg.extend_from_slice(&qtype.to_be_bytes());
         msg.extend_from_slice(&[0, 1]);
         let me: Ipv6Addr = "fd5f:7a9a:c63d:c07c:1176:bff9:51d6:a264".parse().unwrap();
-        let q = Query { from: me, port: 40000, msg: msg.clone() };
+        let q = Query { from: me.into(), port: 40000, msg: msg.clone() };
         // A query is a reply turned around: reuse the builder, then swap the ends
         // (the checksum stays right: the sum doesn't depend on their order).
         let mut p = reply(&q, &msg);
@@ -265,7 +290,28 @@ mod tests {
         let r4 = answer(&q.msg, end, A, NOERROR, Some(v4.into()));
         assert_eq!(&r4[r4.len() - 4..], &v4.octets());
         let pkt = reply(&q, &r);
-        assert_eq!(&pkt[24..40], &q.from.octets());
+        let std::net::IpAddr::V6(from) = q.from else { panic!("asked over IPv6") };
+        assert_eq!(&pkt[24..40], &from.octets());
+    }
+
+    #[test]
+    fn asked_and_answered_over_ipv4() {
+        // Haiku: a program at the interface's address asks 198.18.0.53.
+        let msg = query_packet("nas.vork", A)[48..].to_vec();
+        let me = std::net::Ipv4Addr::new(198, 18, 51, 252);
+        let p = crate::exit::udp4(me, 41000, ADDR4, 53, &msg);
+        let q = query_in(&p).unwrap();
+        assert_eq!((q.from, q.port), (me.into(), 41000));
+        assert_eq!(q.msg, msg);
+        // To another address or port: not the resolver's.
+        assert!(query_in(&crate::exit::udp4(me, 41000, std::net::Ipv4Addr::new(198, 18, 0, 54), 53, &msg)).is_none());
+        assert!(query_in(&crate::exit::udp4(me, 41000, ADDR4, 54, &msg)).is_none());
+        // The answer goes back over IPv4, from the resolver to the asker.
+        let r = reply(&q, b"answer");
+        assert_eq!(r[0] >> 4, 4);
+        assert_eq!(&r[12..16], &ADDR4.octets());
+        assert_eq!(&r[16..20], &me.octets());
+        assert_eq!(crate::exit::udp4_parts(&r), Some((53, 41000, &b"answer"[..])));
     }
 
     #[test]

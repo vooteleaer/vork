@@ -154,7 +154,7 @@ pub fn resolvers_in(text: &str) -> Vec<std::net::SocketAddr> {
     text.lines()
         .filter_map(|l| l.trim().strip_prefix("nameserver"))
         .filter_map(|a| a.trim().parse::<std::net::IpAddr>().ok())
-        .filter(|ip| *ip != std::net::IpAddr::V6(crate::dns::ADDR))
+        .filter(|ip| *ip != std::net::IpAddr::V6(crate::dns::ADDR) && *ip != std::net::IpAddr::V4(crate::dns::ADDR4))
         .map(|ip| std::net::SocketAddr::new(ip, 53))
         .take(3)
         .collect()
