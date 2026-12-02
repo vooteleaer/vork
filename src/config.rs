@@ -188,8 +188,9 @@ devices = []
 # is fd<its address> there, and every node it knows is fd<theirs>.
 # tun = "vork0"
 # With it, .vork names work for every program: systemd-resolved asks the node
-# for them; without it, the node goes first in /etc/resolv.conf, passes other
-# names on to the servers there, and puts the file back when it stops.
+# for them; without it (and on Haiku), the node goes first in the machine's
+# resolv.conf, passes other names on to the servers there, and puts the file
+# back when it stops.
 # "off" leaves the machine's resolver alone.
 # dns = "auto"
 
