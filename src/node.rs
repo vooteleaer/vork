@@ -1105,7 +1105,7 @@ impl Node {
                 });
             }
         }
-        #[cfg(not(any(target_os = "linux", target_os = "android")))]
+        #[cfg(not(any(target_os = "linux", target_os = "android", target_os = "haiku")))]
         drop(tun_tx);
         if let Some(name) = self.cfg.tun.clone().filter(|t| t != "fd") {
             let addr = crate::tun::overlay(&self.my_hash);
@@ -1126,7 +1126,25 @@ impl Node {
                     }
                     self.tun = Some(Arc::new(t));
                 }
-                Err(e) => warn(format!("no interface: {e:#}")),
+                Err(e) => {
+                    warn(format!("no interface: {e:#}"));
+                    // Haiku at login: the node's job can start before the network
+                    // stack takes a tunnel interface; tried again for two minutes.
+                    #[cfg(target_os = "haiku")]
+                    {
+                        let (tx, v4) = (tun_tx.clone(), self.aliases.me);
+                        std::thread::spawn(move || {
+                            for _ in 0..40 {
+                                std::thread::sleep(Duration::from_secs(3));
+                                if let Ok(t) = crate::tun::Tun::open(&name, addr, v4, crate::tun::MTU) {
+                                    let _ = tx.blocking_send(Arc::new(t));
+                                    return;
+                                }
+                            }
+                            crate::node::log("no interface after two minutes: restart the node to try again");
+                        });
+                    }
+                }
             }
         }
         let mut tun = self.tun.clone();
@@ -1271,7 +1289,15 @@ impl Node {
                     }
                 }
                 Some(t) = tun_rx.recv() => {
-                    log(format!("interface handed over: this node is {}", crate::tun::overlay(&self.my_hash)));
+                    if self.cfg.tun.as_deref() == Some("fd") {
+                        log(format!("interface handed over: this node is {}", crate::tun::overlay(&self.my_hash)));
+                    } else {
+                        // Opened at a later try (Haiku at login).
+                        log(format!("interface {} up: this node is {}", t.name, crate::tun::overlay(&self.my_hash)));
+                        if let Err(why) = crate::dns::register(&t.name) {
+                            self.take_system_names(&why);
+                        }
+                    }
                     tun = Some(t.clone());
                     self.tun = Some(t);
                 }

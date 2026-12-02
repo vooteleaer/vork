@@ -110,7 +110,7 @@ Your devices then reach Home Assistant at `http://homeassistant.vork:8123`. The 
 pkgman install ./vork-<version>-1-x86_64.hpkg
 ```
 
-The node starts at the next login (or now: `/boot/system/apps/vork/vork-node &` in Terminal). Its dashboard is **vØrk** in the Deskbar's Applications menu. Haiku has no IPv6: the node's interface is IPv4 only, so programs there reach your devices at their `198.18.x.x` addresses (shown in the dashboard), and by `.vork` name: the node goes first in Haiku's `resolv.conf` (at `198.18.0.53`) and passes other names on to your network's servers.
+The node starts at the next login (or now: `/boot/system/apps/vork/vork-node &` in Terminal). Its dashboard is **vØrk** in the Deskbar's Applications menu. Haiku has no IPv6: the node's interface is IPv4 only, so programs there reach your devices at their `198.18.x.x` addresses (shown in the dashboard), and by `.vork` name: the node goes first in Haiku's `resolv.conf` (at `198.18.0.53`) and passes other names on to your network's servers. Its log is `~/config/var/log/vork.log`.
 
 ## Link your devices
 

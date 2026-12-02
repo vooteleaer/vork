@@ -53,7 +53,13 @@ if [ ! -e "$C" ]; then
 	/bin/vork init --config "$C" --port auto --tun tun/0
 	sed -i 's|^# web = .*|web = "127.0.0.1:8742"|' "$C"
 fi
-exec /bin/vork run --config "$C"
+# Its log where Haiku's other services keep theirs; one older kept past 10 MB.
+L=$HOME/config/var/log
+mkdir -p "$L"
+if [ -f "$L/vork.log" ] && [ "$(stat -c %s "$L/vork.log" 2>/dev/null || echo 0)" -gt 10485760 ]; then
+	mv -f "$L/vork.log" "$L/vork.1.log"
+fi
+exec /bin/vork run --config "$C" --log-file "$L/vork.log"
 EOF
 # The dashboard, in the browser, with the key the node keeps.
 cat > "$STAGE/apps/vork/vØrk" <<'EOF'
