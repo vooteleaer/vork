@@ -1075,6 +1075,17 @@ document.addEventListener("click", async (e) => {
   }
   if (d.set) {
     if (d.set === "exit_auto") return act({ cmd: "set", key: "exit_via", value: t.checked ? "auto" : "" }, t.checked ? "The exit is chosen automatically" : "Internet directly");
+    // Offering an exit is set up at start: the node starts again now (its service
+    // brings it back), as the app does, rather than at some later start.
+    if (d.set === "exit" && !APP) {
+      try {
+        const r = await cmd({ cmd: "set", key: "exit", value: t.checked });
+        if (r.error) toast(r.error, true);
+        else if (r.restart) { await cmd({ cmd: "restart" }); toast((t.checked ? "Offering an exit" : "No longer an exit") + ": the node restarts, back in a few seconds"); }
+        else toast("Saved");
+      } catch (e) { toast("The node didn't answer", true); }
+      return refresh();
+    }
     return act({ cmd: "set", key: d.set, value: t.checked }, "Saved");
   }
 });

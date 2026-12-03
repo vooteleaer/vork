@@ -59,7 +59,13 @@ mkdir -p "$L"
 if [ -f "$L/vork.log" ] && [ "$(stat -c %s "$L/vork.log" 2>/dev/null || echo 0)" -gt 10485760 ]; then
 	mv -f "$L/vork.log" "$L/vork.1.log"
 fi
-exec /bin/vork run --config "$C" --log-file "$L/vork.log"
+# launch_daemon doesn't start a job again: a node that asks to be restarted
+# (exit 75: a setting taken at start, an update put in place) is, here.
+while :; do
+	/bin/vork run --config "$C" --log-file "$L/vork.log"
+	[ $? -eq 75 ] || exit
+	sleep 1
+done
 EOF
 # The dashboard, in the browser, with the key the node keeps.
 cat > "$STAGE/apps/vork/vØrk" <<'EOF'
