@@ -2539,6 +2539,16 @@ impl Node {
     }
 
     fn probe_paths(&mut self) {
+        // The far end of a path (a session the other node opened) probes too,
+        // only to know its round trip: it doesn't judge the path, its opener does.
+        let theirs: Vec<(u32, u64)> = self.ends.iter().filter(|(_, e)| !e.origin && e.dest.is_some()).map(|(k, _)| *k).collect();
+        for key in theirs {
+            let nonce = rand_u64();
+            if let Some(e) = self.ends.get_mut(&key) {
+                e.probe = Some((nonce, Instant::now()));
+            }
+            self.send_msg(key.0, &Msg::Probe { label: key.1, nonce, reply: false });
+        }
         let mine: Vec<(u32, u64)> = self.ends.iter().filter(|(_, e)| e.origin).map(|(k, _)| *k).collect();
         for key in mine {
             let e = self.ends.get_mut(&key).unwrap();
