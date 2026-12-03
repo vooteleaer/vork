@@ -820,10 +820,17 @@ function releaseCard(running, target) {
     <div class="notes">${md(L.body) || '<p class="sub">No notes.</p>'}</div></div>`;
 }
 
+// The app's store, when it came from one (F-Droid): its updates come from
+// there, so GitHub isn't asked and its files aren't offered.
+function store() { try { return APP && APP.store ? APP.store() : ""; } catch (e) { return ""; } }
+
 function pUpdates() {
   const u = S.update || {};
-  checkReleases();
   const running = u.version || (APP && APP.version()) || "";
+  if (store()) return `<div class="grid g2">
+    ${kpi("This version", esc(running || "build " + (u.build ?? "–")), `build ${u.build ?? "–"} · Android app`)}
+    ${kpi("Updates", esc(store()), `the ${esc(store())} app installs newer versions`)}</div>`;
+  checkReleases();
   const L = REL && REL.list && REL.list[0];
   const kpis = `<div class="grid g2">
     ${kpi("This version", esc(running || "build " + (u.build ?? "–")), `build ${u.build ?? "–"} · ${esc(APP ? "Android app" : u.target || "")}`)}

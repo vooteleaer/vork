@@ -139,6 +139,10 @@ class MainActivity : ComponentActivity() {
         @JavascriptInterface
         fun version(): String = runCatching { packageManager.getPackageInfo(packageName, 0).versionName }.getOrNull() ?: ""
 
+        /** Where this app's updates come from: "" (GitHub's releases) or "F-Droid". */
+        @JavascriptInterface
+        fun store(): String = BuildConfig.STORE
+
         /** A web link (a release's download or page) in the phone's browser. */
         @JavascriptInterface
         fun open(url: String) {

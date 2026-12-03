@@ -4,8 +4,7 @@ plugins {
 }
 
 // The version (ADR-0029): the node crate's (vork), a release's when
-// this commit is tagged with it, else a build towards it; the commit count is
-// the versionCode, so each build installs over the one before.
+// this commit is tagged with it, else a build towards it.
 // clients/android/ in the vork repository.
 val repo = rootProject.projectDir.parentFile.parentFile
 fun git(vararg args: String): String = try {
@@ -16,6 +15,18 @@ fun git(vararg args: String): String = try {
 val workspaceVersion = File(repo, "Cargo.toml").readLines().dropWhile { it.trim() != "[package]" }.first { it.startsWith("version = ") }.substringAfter('"').substringBefore('"')
 val commits = git("rev-list", "--count", "HEAD").toIntOrNull() ?: 1
 val released = git("describe", "--exact-match", "--tags", "HEAD") == "v$workspaceVersion"
+// The versionCode follows the last release tag: vX.Y.Z is X*1000000 +
+// Y*10000 + Z*100, a build after it that plus the commits since. Each build
+// installs over the one before, and F-Droid works a release's code out from
+// its tag (packaging/fdroid).
+fun code(version: String): Int = version.split('.').map { it.toInt() }.let { (x, y, z) -> x * 1_000_000 + y * 10_000 + z * 100 }
+// "v0.8.0-2-gb15d071": the last release and the commits since it.
+val since = Regex("""^v(\d+\.\d+\.\d+)-(\d+)-g[0-9a-f]+$""").find(git("describe", "--tags", "--long", "--match", "v[0-9]*"))
+val versionCodeNow = since?.let { code(it.groupValues[1]) + it.groupValues[2].toInt() } ?: code(workspaceVersion)
+// -Pfdroid: the build F-Droid makes and signs with its own key. The app then
+// says its updates come from F-Droid (the dashboard offers no GitHub files),
+// and the APK is left unsigned.
+val fdroid = project.hasProperty("fdroid")
 
 android {
     namespace = "org.vork.net"
@@ -25,12 +36,15 @@ android {
         applicationId = "org.vork.net"
         minSdk = 26
         targetSdk = 34
-        versionCode = commits
+        versionCode = versionCodeNow
         versionName = if (released) workspaceVersion else "$workspaceVersion-dev.$commits"
+        // Where its updates come from: "" (GitHub, the dashboard shows its files) or "F-Droid".
+        buildConfigField("String", "STORE", if (fdroid) "\"F-Droid\"" else "\"\"")
         // The node can be built for 64-bit ARM phones, 32-bit ARM (TV boxes such as
         // the Mi Box run a 32-bit Android) and x86_64 emulators.
-        // Only the ABIs build-apk.ps1 built (its jniLibs), so a device of
-        // another one isn't offered an APK without the app's own libraries.
+        // Only the ABIs the native build made (its jniLibs: build-apk.ps1 or
+        // build-native.sh), so a device of another one isn't offered an APK
+        // without the app's own libraries.
         ndk { abiFilters += (File(projectDir, "src/main/jniLibs").listFiles()?.filter { it.isDirectory }?.map { it.name } ?: emptyList()).ifEmpty { listOf("arm64-v8a") } }
     }
 
@@ -39,12 +53,13 @@ android {
     sourceSets["main"].assets.srcDir(File(repo, "src/web"))
 
     buildTypes {
-        // Signed with the debug key for now: for testers, not a store.
+        // Signed with the debug key for now (testers, GitHub); F-Droid's is
+        // left unsigned for F-Droid to sign.
         release {
             isMinifyEnabled = true
             isShrinkResources = true
             proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
-            signingConfig = signingConfigs.getByName("debug")
+            if (!fdroid) signingConfig = signingConfigs.getByName("debug")
         }
     }
 
@@ -58,6 +73,7 @@ android {
         targetCompatibility = JavaVersion.VERSION_17
     }
     kotlinOptions { jvmTarget = "17" }
+    buildFeatures { buildConfig = true }
 }
 
 dependencies {

@@ -1,0 +1,18 @@
+<p>vØrk (say "vurk") connects your phone, laptop, home server and desktop so they can reach each other from anywhere, as if they were on the same home network. There is no account to make and no company in the middle: no coordination server that could go down, be shut off, or be told who talks to whom.</p>
+
+<p><b>What you can do with it</b></p>
+<ul>
+<li><b>Reach your own devices from anywhere.</b> Open your home server, SSH to your desktop or check a camera on mobile data, by name (<i>home-server.vork</i>). It works behind home routers and mobile networks.</li>
+<li><b>Use your home internet when you're away.</b> Turn a device at home into an exit node, and on someone else's Wi-Fi your phone sends its internet traffic through it.</li>
+<li><b>Keep everything else out.</b> Only devices you link can reach your devices' services. Other people's nodes can carry your traffic but can't open a connection to you.</li>
+<li><b>Link a device by scanning its QR code</b>, or by approving its request.</li>
+</ul>
+
+<p><b>How it works</b></p>
+<p>Every device has a key, and its address is the key's fingerprint: nobody hands addresses out and nobody can take one over. Any vØrk node can carry traffic for others, but can't read it: what you send is sealed with WireGuard for the receiving device only. Your devices measure their routes all the time and switch to a direct link when they can.</p>
+
+<p>The app runs the vØrk node, shows its dashboard (your devices, routes, exit node, firewall, settings) and gives your other apps a VPN interface to your devices. It also runs on Android TV.</p>
+
+<p>The same network runs on Windows, Linux, Haiku, Home Assistant and NAS boxes: see https://github.com/vooteleaer/vork</p>
+
+<p><b>vØrk is an early prototype.</b> It runs every day on the author's own devices, but its formats still change between versions and nothing has been audited. Try it if you're curious; don't rely on it for anything important yet.</p>

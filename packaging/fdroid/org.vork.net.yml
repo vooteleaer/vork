@@ -1,0 +1,51 @@
+# The vØrk app's F-Droid metadata: the file F-Droid keeps as
+# metadata/org.vork.net.yml in fdroiddata (https://gitlab.com/fdroid/fdroiddata).
+# Kept here so a change to how the app builds changes it in the same commit;
+# a copy goes to fdroiddata when it differs. The listing's texts and images
+# are in fastlane/metadata/android, which F-Droid reads from the repository.
+#
+# A release's versionCode comes from its tag: vX.Y.Z is X*1000000 + Y*10000 +
+# Z*100 (clients/android/net/build.gradle.kts), so F-Droid works it out from
+# Cargo.toml's version at the tag (UpdateCheckData, VercodeOperation).
+Categories:
+  - Connectivity
+  - Internet
+License: MIT
+SourceCode: https://github.com/vooteleaer/vork
+IssueTracker: https://github.com/vooteleaer/vork/issues
+Changelog: https://github.com/vooteleaer/vork/releases
+
+AutoName: vØrk
+
+RepoType: git
+Repo: https://github.com/vooteleaer/vork.git
+
+Builds:
+  - versionName: 0.9.0
+    versionCode: 90000
+    commit: v0.9.0
+    subdir: clients/android/net
+    sudo:
+      - apt-get update
+      - apt-get install -y --no-install-recommends build-essential
+    gradle:
+      - yes
+    gradleprops:
+      - fdroid
+    srclibs:
+      - rustup@1.28.2
+    rm:
+      - clients/android/gradle/wrapper/gradle-wrapper.jar
+    build:
+      - bash $$rustup$$/rustup-init.sh -y --profile minimal --default-toolchain 1.99.0 --target aarch64-linux-android,armv7-linux-androideabi,x86_64-linux-android
+      - . "$HOME/.cargo/env"
+      - ../build-native.sh arm64-v8a armeabi-v7a x86_64
+    ndk: r27c
+
+AutoUpdateMode: Version
+UpdateCheckMode: Tags ^v[0-9]+\.[0-9]+\.[0-9]+$
+UpdateCheckData: Cargo.toml|\nversion = "0\.([0-9]+)\.0"|Cargo.toml|\nversion = "([0-9.]+)"
+VercodeOperation:
+  - '%c * 10000'
+CurrentVersion: 0.9.0
+CurrentVersionCode: 90000
