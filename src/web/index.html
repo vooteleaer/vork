@@ -1010,11 +1010,16 @@ function draw(force) {
   }
 }
 
+let BUILD = null;
 async function refresh() {
   if (!token()) { nokey = true; draw(); return; }
   try {
     const [s, m] = await Promise.all([api("/api/status"), api("/api/metrics")]);
     S = s; M = m; nokey = false; down = false;
+    // The node updated itself (ADR-0028): its page may have changed with it, and
+    // a window left open for days would keep the old one. Load the node's again.
+    const build = s.update?.build;
+    if (build != null) { if (BUILD != null && build !== BUILD) return location.reload(); BUILD = build; }
     if (page === "log") { const l = await api("/api/log"); LOG = l.lines || []; LOGERR = l.error || ""; }
   } catch (e) { if (!nokey) down = true; }
   draw();
