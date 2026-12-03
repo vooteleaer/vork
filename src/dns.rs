@@ -171,7 +171,9 @@ pub fn reply(to: &Query, msg: &[u8]) -> Vec<u8> {
     p
 }
 
-/// Asks the network's own servers (names outside `.vork`), each in turn.
+/// Asks the network's own servers (names outside `.vork`), each in turn,
+/// 4 s each: a first lookup through a slow server (a VM's, 2 s) has to fit,
+/// within the 5 s a resolver gives a server before it asks the next.
 pub async fn forward(upstream: Vec<SocketAddr>, msg: Vec<u8>) -> Option<Vec<u8>> {
     for server in upstream {
         let bind: SocketAddr = if server.is_ipv4() { "0.0.0.0:0".parse().unwrap() } else { "[::]:0".parse().unwrap() };
@@ -180,7 +182,7 @@ pub async fn forward(upstream: Vec<SocketAddr>, msg: Vec<u8>) -> Option<Vec<u8>>
             continue;
         }
         let mut buf = vec![0u8; 4096];
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(4);
         while let Ok(Ok((n, from))) = tokio::time::timeout_at(deadline, s.recv_from(&mut buf)).await {
             if from.ip() == server.ip() && n >= 2 && buf[..2] == msg[..2] {
                 return Some(buf[..n].to_vec());

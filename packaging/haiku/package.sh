@@ -61,9 +61,17 @@ if [ -f "$L/vork.log" ] && [ "$(stat -c %s "$L/vork.log" 2>/dev/null || echo 0)"
 fi
 # launch_daemon doesn't start a job again: a node that asks to be restarted
 # (exit 75: a setting taken at start, an update put in place) is, here.
+# The node runs as a child, so a stop (launch_roster stop, shutdown) is
+# passed on to it: else it would keep running without its job.
+P=
+trap '[ -n "$P" ] && kill -TERM $P 2>/dev/null; wait $P 2>/dev/null; exit 0' TERM INT HUP
 while :; do
-	/bin/vork run --config "$C" --log-file "$L/vork.log"
-	[ $? -eq 75 ] || exit
+	/bin/vork run --config "$C" --log-file "$L/vork.log" &
+	P=$!
+	wait $P
+	R=$?
+	P=
+	[ $R -eq 75 ] || exit $R
 	sleep 1
 done
 EOF
