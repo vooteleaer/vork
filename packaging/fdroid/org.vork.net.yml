@@ -9,7 +9,7 @@
 # Cargo.toml's version at the tag (UpdateCheckData, VercodeOperation).
 Categories:
   - Connectivity
-  - Internet
+  - VPN & Proxy
 License: MIT
 SourceCode: https://github.com/vooteleaer/vork
 IssueTracker: https://github.com/vooteleaer/vork/issues
@@ -33,7 +33,7 @@ Builds:
     gradleprops:
       - fdroid
     srclibs:
-      - rustup@1.28.2
+      - rustup@1.29.3
     rm:
       - clients/android/gradle/wrapper/gradle-wrapper.jar
     build:
