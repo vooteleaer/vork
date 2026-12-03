@@ -165,7 +165,7 @@ The dashboard's **Updates** page shows the newest release and what's new in it, 
 
 ## The installers over vØrk
 
-The release files are also in a public vØrk storage library, **vØrk installers**: every release's files as on GitHub, with their `SHA256SUMS`, in folders by program and version (`/vork/0.7.0/`, `/vork-storage/0.6.0/`). Once a device runs vØrk and [vØrk storage](https://github.com/vooteleaer/vork-storage), it can take the next release, or the installer for another device, from your own network instead of GitHub, and keeps a copy for the others it reaches. Its records are signed by the library's writer, so nobody else can put a file in it.
+The release files are also in a public vØrk storage library, **vØrk installers**: every release's files as on GitHub, with their `SHA256SUMS`, in folders by program and version (`/vork/0.8.0/`, `/vork-storage/0.8.0/`). Once a device runs vØrk and [vØrk storage](https://github.com/vooteleaer/vork-storage), it can take the next release, or the installer for another device, from your own network instead of GitHub, and keeps a copy for the others it reaches. Its records are signed by the library's writer, so nobody else can put a file in it.
 
 It's announced on the network: in vØrk storage, **Announces → vØrk installers → Join**. Or join it by its link:
 

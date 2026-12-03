@@ -10,7 +10,7 @@
 # and identity in ~/config/settings/vork; its dashboard opens in WebPositive
 # from the Deskbar's Applications menu. Its interface (tun/0, Haiku's
 # tunnel driver) is IPv4 only, as Haiku's network: programs there reach your
-# devices at their 198.18 addresses; .vork names don't resolve there yet.
+# devices at their 198.18 addresses and by .vork name (198.18.0.53).
 #
 # Four crates need a change for Haiku until their releases have it; build
 # with a copy of each from ~/.cargo/registry, changed, given as
