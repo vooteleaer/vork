@@ -1886,6 +1886,7 @@ dependencies = [
  "ed25519-dalek",
  "getrandom 0.2.17",
  "hex",
+ "if-addrs",
  "igd-next",
  "ipstack",
  "libc",

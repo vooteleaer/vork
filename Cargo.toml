@@ -48,6 +48,8 @@ qrcode = { version = "0.14.1", default-features = false }
 # Local network discovery; not on Haiku yet (mdns-sd needs IP_PKTINFO).
 [target.'cfg(not(target_os = "haiku"))'.dependencies]
 mdns-sd = "0.22.0"
+# The interfaces a device's services are announced on (mdns-sd's own dependency).
+if-addrs = "0.15.0"
 
 [target."cfg(windows)".dependencies]
 windows-service = "0.8"

@@ -216,17 +216,236 @@ pub fn shared(_mdns: &ServiceDaemon, _kinds: &[String]) -> Vec<serde_json::Value
 
 /// Announces a service of one of the owner's devices; its full name, to withdraw it.
 #[cfg(not(target_os = "haiku"))]
-pub fn announce(mdns: &ServiceDaemon, s: &Proxied, ip: std::net::Ipv4Addr) -> Option<String> {
-    let props: std::collections::HashMap<String, String> = s.txt.iter().cloned().collect();
-    let info = mdns_sd::ServiceInfo::new(&format!("{}.local.", s.kind), &s.name, &format!("{}.local.", s.name), ip.to_string().as_str(), s.port, props).ok()?;
-    let full = info.get_fullname().to_string();
-    mdns.register(info).ok()?;
-    Some(full)
+pub fn announce(_mdns: &ServiceDaemon, s: &Proxied, ip: std::net::Ipv4Addr) -> Option<String> {
+    proxy::add(s.clone(), ip)
 }
 
 #[cfg(not(target_os = "haiku"))]
-pub fn withdraw(mdns: &ServiceDaemon, full: &str) {
-    let _ = mdns.unregister(full);
+pub fn withdraw(_mdns: &ServiceDaemon, full: &str) {
+    proxy::remove(full);
+}
+
+/// The responder for devices' services. mdns-sd sends an address only on an
+/// interface whose subnet holds it, and a device's vØrk address (198.18/15)
+/// is in none, so it never announced them; these records are sent by hand:
+/// on each IPv4 interface outside vØrk, every minute, in answer to queries
+/// for them, and with TTL 0 when withdrawn. Programs on this machine (Home
+/// Assistant, Music Assistant) get them through multicast loopback; others
+/// on the network see them too, and reach the address if they route
+/// 198.18/15 through this node.
+#[cfg(not(target_os = "haiku"))]
+mod proxy {
+    use super::Proxied;
+    use std::collections::HashMap;
+    use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, UdpSocket};
+    use std::sync::{Mutex, OnceLock};
+    use std::time::{Duration, Instant};
+
+    const GROUP: Ipv4Addr = Ipv4Addr::new(224, 0, 0, 251);
+    const TTL: u32 = 120;
+    const AGAIN: Duration = Duration::from_secs(60);
+
+    struct Entry {
+        s: Proxied,
+        ip: Ipv4Addr,
+        sent: Option<Instant>,
+    }
+
+    /// By full name (`name._kind._tcp.local`).
+    static ENTRIES: Mutex<Option<HashMap<String, Entry>>> = Mutex::new(None);
+    static SOCK: OnceLock<Option<UdpSocket>> = OnceLock::new();
+
+    fn full(s: &Proxied) -> String {
+        format!("{}.{}.local", s.name, s.kind)
+    }
+
+    pub fn add(s: Proxied, ip: Ipv4Addr) -> Option<String> {
+        let sock = sock()?;
+        let f = full(&s);
+        let pkt = records(&s, ip, TTL);
+        ENTRIES.lock().unwrap().get_or_insert_with(Default::default).insert(f.clone(), Entry { s, ip, sent: Some(Instant::now()) });
+        send(sock, &pkt);
+        Some(f)
+    }
+
+    pub fn remove(f: &str) {
+        let gone = ENTRIES.lock().unwrap().as_mut().and_then(|e| e.remove(f));
+        if let (Some(e), Some(sock)) = (gone, sock()) {
+            send(sock, &records(&e.s, e.ip, 0));
+        }
+    }
+
+    /// The IPv4 addresses of the interfaces to announce on: not loopback, not vØrk's own.
+    fn interfaces() -> Vec<Ipv4Addr> {
+        let mut v: Vec<Ipv4Addr> = if_addrs::get_if_addrs()
+            .unwrap_or_default()
+            .into_iter()
+            .filter_map(|i| match i.ip() {
+                std::net::IpAddr::V4(a) if !a.is_loopback() && !crate::alias::in_range(a) => Some(a),
+                _ => None,
+            })
+            .collect();
+        v.sort();
+        v.dedup();
+        v
+    }
+
+    fn send(sock: &UdpSocket, pkt: &[u8]) {
+        let s2 = socket2::SockRef::from(sock);
+        for a in interfaces() {
+            let _ = s2.join_multicast_v4(&GROUP, &a);
+            if s2.set_multicast_if_v4(&a).is_ok() {
+                let _ = sock.send_to(pkt, SocketAddrV4::new(GROUP, 5353));
+            }
+        }
+    }
+
+    fn sock() -> Option<&'static UdpSocket> {
+        SOCK.get_or_init(|| {
+            use socket2::{Domain, Protocol, Socket, Type};
+            let s = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP)).ok()?;
+            s.set_reuse_address(true).ok()?;
+            #[cfg(unix)]
+            unsafe {
+                use std::os::fd::AsRawFd;
+                let one: libc::c_int = 1;
+                libc::setsockopt(s.as_raw_fd(), libc::SOL_SOCKET, libc::SO_REUSEPORT, &one as *const _ as *const libc::c_void, std::mem::size_of::<libc::c_int>() as libc::socklen_t);
+            }
+            s.bind(&SocketAddr::from(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 5353)).into()).ok()?;
+            let _ = s.set_multicast_loop_v4(true);
+            let _ = s.set_multicast_ttl_v4(255);
+            let sock: UdpSocket = s.into();
+            let _ = sock.set_read_timeout(Some(Duration::from_secs(1)));
+            let rx = sock.try_clone().ok()?;
+            std::thread::Builder::new().name("vork-mdns-proxy".into()).spawn(move || serve(rx)).ok()?;
+            Some(sock)
+        })
+        .as_ref()
+    }
+
+    /// Answers queries for the services and their hosts, and sends them again every minute.
+    fn serve(sock: UdpSocket) {
+        let mut buf = [0u8; 9000];
+        loop {
+            let mut due: Vec<(String, Vec<u8>)> = Vec::new();
+            if let Ok((n, _)) = sock.recv_from(&mut buf) {
+                if let Some(qs) = questions(&buf[..n]) {
+                    let g = ENTRIES.lock().unwrap();
+                    for (f, e) in g.iter().flatten() {
+                        let kind = format!("{}.local", e.s.kind).to_ascii_lowercase();
+                        let host = format!("{}.local", e.s.name).to_ascii_lowercase();
+                        if qs.iter().any(|q| *q == kind || *q == f.to_ascii_lowercase() || *q == host) {
+                            due.push((f.clone(), records(&e.s, e.ip, TTL)));
+                        }
+                    }
+                }
+            }
+            {
+                let mut g = ENTRIES.lock().unwrap();
+                for (f, e) in g.iter_mut().flatten() {
+                    // An answer at most once a second; an announcement every minute.
+                    let asked = due.iter().any(|(d, _)| d == f);
+                    let last = e.sent.map_or(Duration::MAX, |t| t.elapsed());
+                    if (asked && last >= Duration::from_secs(1)) || last >= AGAIN {
+                        e.sent = Some(Instant::now());
+                        if !asked {
+                            due.push((f.clone(), records(&e.s, e.ip, TTL)));
+                        }
+                    } else if asked {
+                        due.retain(|(d, _)| d != f);
+                    }
+                }
+            }
+            for (_, pkt) in due {
+                send(&sock, &pkt);
+            }
+        }
+    }
+
+    fn put_name(out: &mut Vec<u8>, name: &str) {
+        for l in name.trim_end_matches('.').split('.') {
+            let l = &l.as_bytes()[..l.len().min(63)];
+            out.push(l.len() as u8);
+            out.extend_from_slice(l);
+        }
+        out.push(0);
+    }
+
+    fn put_record(out: &mut Vec<u8>, name: &str, kind: u16, flush: bool, ttl: u32, rdata: &[u8]) {
+        put_name(out, name);
+        out.extend_from_slice(&kind.to_be_bytes());
+        out.extend_from_slice(&(if flush { 0x8001u16 } else { 1 }).to_be_bytes());
+        out.extend_from_slice(&ttl.to_be_bytes());
+        out.extend_from_slice(&(rdata.len() as u16).to_be_bytes());
+        out.extend_from_slice(rdata);
+    }
+
+    /// A response with the service's PTR, SRV, TXT and its host's A record.
+    pub(super) fn records(s: &Proxied, ip: Ipv4Addr, ttl: u32) -> Vec<u8> {
+        let f = full(s);
+        let host = format!("{}.local", s.name);
+        let mut out = vec![0, 0, 0x84, 0, 0, 0, 0, 4, 0, 0, 0, 0];
+        let mut ptr = Vec::new();
+        put_name(&mut ptr, &f);
+        put_record(&mut out, &format!("{}.local", s.kind), 12, false, ttl, &ptr);
+        let mut srv = vec![0, 0, 0, 0];
+        srv.extend_from_slice(&s.port.to_be_bytes());
+        put_name(&mut srv, &host);
+        put_record(&mut out, &f, 33, true, ttl, &srv);
+        let mut txt = Vec::new();
+        for (k, v) in &s.txt {
+            let kv = format!("{k}={v}");
+            let kv = &kv.as_bytes()[..kv.len().min(255)];
+            txt.push(kv.len() as u8);
+            txt.extend_from_slice(kv);
+        }
+        if txt.is_empty() {
+            txt.push(0);
+        }
+        put_record(&mut out, &f, 16, true, ttl, &txt);
+        put_record(&mut out, &host, 1, true, ttl, &ip.octets());
+        out
+    }
+
+    /// The names asked in a query (lowercase, without the final dot); None for a response.
+    pub(super) fn questions(p: &[u8]) -> Option<Vec<String>> {
+        if p.len() < 12 || p[2] & 0x80 != 0 {
+            return None;
+        }
+        let n = u16::from_be_bytes([p[4], p[5]]) as usize;
+        let mut at = 12;
+        let mut out = Vec::new();
+        for _ in 0..n.min(32) {
+            let (name, next) = read_name(p, at)?;
+            out.push(name);
+            at = next + 4;
+            if at > p.len() {
+                return None;
+            }
+        }
+        Some(out)
+    }
+
+    /// A name at `at`, following compression pointers; and where the next field starts.
+    fn read_name(p: &[u8], mut at: usize) -> Option<(String, usize)> {
+        let mut labels: Vec<String> = Vec::new();
+        let mut end = None;
+        for _ in 0..64 {
+            let len = *p.get(at)? as usize;
+            if len == 0 {
+                return Some((labels.join(".").to_ascii_lowercase(), end.unwrap_or(at + 1)));
+            }
+            if len & 0xc0 == 0xc0 {
+                let to = ((len & 0x3f) << 8) | *p.get(at + 1)? as usize;
+                end.get_or_insert(at + 2);
+                at = to;
+                continue;
+            }
+            labels.push(String::from_utf8_lossy(p.get(at + 1..at + 1 + len)?).into_owned());
+            at += 1 + len;
+        }
+        None
+    }
 }
 
 #[cfg(target_os = "haiku")]
@@ -272,6 +491,22 @@ mod tests {
         assert_eq!(l[0].kind, "_esphomelib._tcp");
         assert_eq!(l[0].port, 6053);
         assert!(l[0].txt.contains(&("mac".into(), "aca7043c28d8".into())));
+    }
+
+    #[test]
+    fn proxied_records_and_queries() {
+        let s = Proxied { kind: "_sendspin._tcp".into(), name: "player".into(), port: 8928, txt: vec![("path".into(), "/sendspin".into())] };
+        let r = proxy::records(&s, "198.18.246.233".parse().unwrap(), 120);
+        assert_eq!(&r[6..8], &[0, 4]);
+        assert!(r.windows(4).any(|w| w == [198, 18, 246, 233]));
+        assert!(r.windows(15).any(|w| w == b"\x0epath=/sendspin"));
+        // A response is no query.
+        assert_eq!(proxy::questions(&r), None);
+        // A query for the type, then one using a compression pointer to it.
+        let mut q = vec![0, 0, 0, 0, 0, 2, 0, 0, 0, 0, 0, 0];
+        q.extend_from_slice(b"\x09_sendspin\x04_tcp\x05local\x00\x00\x0c\x00\x01");
+        q.extend_from_slice(b"\x06PLAYER\xc0\x0c\x00\x21\x80\x01");
+        assert_eq!(proxy::questions(&q).unwrap(), vec!["_sendspin._tcp.local".to_string(), "player._sendspin._tcp.local".to_string()]);
     }
 
     #[test]
