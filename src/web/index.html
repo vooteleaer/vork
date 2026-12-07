@@ -364,7 +364,8 @@ function topoGraph() {
   const nodes = {}, edges = {};
   const node = (a, o) => (nodes[a] = Object.assign(nodes[a] || { a }, o));
   node(mine, { name: S.name || "this node", me: true, device: true });
-  devs.forEach((a) => { const n = byAddr()[a]; node(a, { name: (n && (n.dns || "").replace(/\.vork$/, "")) || (n && n.name) || short(a), device: true, away: !alive(n) }); });
+  // The group keeps a device's name while it's away; the node's own announce only while it's heard.
+  devs.forEach((a) => { const n = byAddr()[a], d = S.device_names?.[a]; node(a, { name: ((d?.dns || (n && n.dns) || "").replace(/\.vork$/, "")) || d?.name || (n && n.name) || short(a), device: true, away: !alive(n) }); });
   const link = (p, q) => { if (p === q) return; const k = p < q ? p + q : q + p; edges[k] = [p, q]; };
   const from = Object.assign({ [mine]: S.map?.me }, S.map?.devices || {});
   for (const [who, m] of Object.entries(from)) {
