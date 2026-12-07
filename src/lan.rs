@@ -109,6 +109,28 @@ pub fn native(_mdns: &ServiceDaemon, _kind: &str, _name: &str) -> bool {
     false
 }
 
+/// Whether `ip` is on one of this machine's own IPv4 networks (not vØrk's):
+/// a device reached there announces its services here itself. Its own
+/// announcement can't always be seen (a program that finds the name taken,
+/// by a node's announcement for it, doesn't announce at all), so a device on
+/// the same network is never announced for.
+#[cfg(not(target_os = "haiku"))]
+pub fn on_local_network(ip: std::net::IpAddr) -> bool {
+    let std::net::IpAddr::V4(ip) = ip else { return false };
+    if_addrs::get_if_addrs().unwrap_or_default().into_iter().any(|i| match i.addr {
+        if_addrs::IfAddr::V4(a) if !a.ip.is_loopback() && !crate::alias::in_range(a.ip) => {
+            let m = u32::from(a.netmask);
+            m != 0 && u32::from(a.ip) & m == u32::from(ip) & m
+        }
+        _ => false,
+    })
+}
+
+#[cfg(target_os = "haiku")]
+pub fn on_local_network(_ip: std::net::IpAddr) -> bool {
+    false
+}
+
 /// A service of a kind this node shares (`mdns_share`), announced on the
 /// local network by a program on this machine: its port and TXT.
 #[cfg(not(target_os = "haiku"))]
@@ -599,6 +621,20 @@ mod tests {
     fn vork_and_loopback_addresses_are_not_here() {
         for a in ["127.0.0.1", "198.18.246.233", "0.0.0.0", "::1", "fdf6:e947::1", "fe80::1", "192.0.2.1"] {
             assert!(!here(a.parse().unwrap()), "{a}");
+        }
+    }
+
+    #[test]
+    fn own_networks_but_not_vork_or_loopback() {
+        for a in ["127.0.0.1", "198.18.246.233", "fd00::1"] {
+            assert!(!on_local_network(a.parse().unwrap()), "{a}");
+        }
+        // The machine's own LAN address (if it has one) is on its network.
+        if let Some(a) = if_addrs::get_if_addrs().unwrap_or_default().into_iter().find_map(|i| match i.addr {
+            if_addrs::IfAddr::V4(a) if !a.ip.is_loopback() && !crate::alias::in_range(a.ip) && u32::from(a.netmask) != 0 => Some(a.ip),
+            _ => None,
+        }) {
+            assert!(on_local_network(a.into()), "{a}");
         }
     }
 }

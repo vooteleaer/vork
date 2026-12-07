@@ -4879,6 +4879,10 @@ impl Node {
                 if at.elapsed() >= PROXIED_FOR {
                     continue;
                 }
+                // A neighbor on this machine's own network announces itself here.
+                if self.neighbors.values().any(|n| n.up && n.hash == Some(d) && n.addr.is_some_and(|a| crate::lan::on_local_network(a.ip()))) {
+                    continue;
+                }
                 // Not those the device announces itself on this network: Home Assistant here finds it directly.
                 let list: Vec<_> = crate::lan::Proxied::list(v).into_iter().filter(|s| !crate::lan::native(&mdns, &s.kind, &s.name)).collect();
                 if !list.is_empty() {
