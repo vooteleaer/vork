@@ -54,6 +54,9 @@ echo /etc/xdg/autostart/vork-net.desktop > "$STAGE/DEBIAN/conffiles"
 # Depends: the packages holding the libraries the programs link to directly
 # (NEEDED, not ldd's whole tree: those names differ between distributions).
 # The tray's app indicator library is loaded at run time: Recommends.
+# systemd-resolved takes .vork names from the node (without it the node edits
+# resolv.conf, and leaves it alone where another VPN keeps it): Recommends, as
+# it takes over /etc/resolv.conf; part of systemd itself before Debian 12.
 NEEDED=$(for b in "$NODE" "$NET"; do readelf -d "$b" | sed -n 's/.*(NEEDED).*\[\(.*\)\]/\1/p'; done | sort -u)
 DEPS=$(for n in $NEEDED; do
         p=$(ldconfig -p | awk -v n="$n" '$1 == n && /x86-64|AArch64|aarch64/ {print $NF; exit}')
@@ -68,7 +71,7 @@ Architecture: $ARCH
 Maintainer: vØrk <https://github.com/vooteleaer/vork>
 Installed-Size: $SIZE
 Depends: libc6 (>= $GLIBC), $DEPS
-Recommends: libayatana-appindicator3-1
+Recommends: libayatana-appindicator3-1, systemd-resolved | systemd (<< 251)
 Section: net
 Priority: optional
 Homepage: https://github.com/vooteleaer/vork

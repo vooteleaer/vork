@@ -10,7 +10,10 @@ What runs
   `vork status`). Its configuration is /etc/vork/vork.toml, its identity
   and control socket /var/lib/vork. A new install turns on the interface
   (`tun = "vork0"`), so programs reach vØrk addresses (198.18.x.x, fd...)
-  and .vork names.
+  and .vork names. systemd-resolved (recommended) asks the node for .vork
+  names; without it the node puts itself first in /etc/resolv.conf, except
+  where another VPN's resolver is there (100.100.100.100): then install
+  systemd-resolved (and dbus), or point .vork at fd00::53 yourself.
 - vork-net, the window and tray icon: "vØrk" in the applications menu,
   and in the tray at every login (/etc/xdg/autostart/vork-net.desktop).
   It talks to the node through its control socket.
