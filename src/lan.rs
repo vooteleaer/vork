@@ -239,20 +239,25 @@ mod proxy {
     /// lately; asks for its kind every minute (everyone holding one answers).
     pub fn native(kind: &str, name: &str) -> bool {
         let Some(sock) = sock() else { return false };
-        let due = {
+        let (due, first) = {
             let mut g = ASKED.lock().unwrap();
             let a = g.get_or_insert_with(Default::default);
+            let first = !a.contains_key(kind);
             let due = a.get(kind).is_none_or(|t| t.elapsed() >= AGAIN);
             if due {
                 a.insert(kind.to_string(), Instant::now());
             }
-            due
+            (due, first)
         };
         if due {
             let mut q = vec![0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0];
             put_name(&mut q, &format!("{kind}.local"));
             q.extend_from_slice(&[0, 12, 0, 1]);
             send(sock, &q);
+        }
+        // Not known before the first answers: asked again on the next round.
+        if first {
+            return true;
         }
         let f = format!("{name}.{kind}.local").to_ascii_lowercase();
         NATIVE.lock().unwrap().as_ref().and_then(|n| n.get(&f)).is_some_and(|t| t.elapsed() < NATIVE_FOR)

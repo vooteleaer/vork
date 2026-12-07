@@ -76,6 +76,8 @@ const GROUP_AGAIN: Duration = Duration::from_secs(1800);
 /// How a device reaches the owner's other devices, asked by the dashboard's map.
 const PATHS_PATH: &str = "/vork/paths";
 const PATHS_AGAIN: Duration = Duration::from_secs(30);
+/// How long a device's services stay announced here after its last paths answer.
+const PROXIED_FOR: Duration = Duration::from_secs(600);
 
 /// Counters for the dashboard: totals since start (Cell: counted where the node
 /// only reads itself, as in send_raw), and a sample every 5 s for an hour.
@@ -4872,7 +4874,9 @@ impl Node {
         if v4 {
             for d in self.cfg.devices.clone() {
                 let Some((_, Some((at, v)))) = self.device_paths.get(&d) else { continue };
-                if at.elapsed() >= PATHS_AGAIN * 4 {
+                // Kept through answers that come late (a device behind relays):
+                // each withdrawal makes programs here drop the service.
+                if at.elapsed() >= PROXIED_FOR {
                     continue;
                 }
                 // Not those the device announces itself on this network: Home Assistant here finds it directly.
