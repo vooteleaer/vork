@@ -96,38 +96,12 @@ impl Proxied {
     }
 }
 
-/// Instances of a type announced on the local network by the devices
-/// themselves (not at a vØrk address), by name, when last seen: a device on
-/// this node's own network needs no announcing for it.
+/// Whether `name` of `kind` is announced on the local network by the device
+/// itself (not by a node for it, at a vØrk address): a device on this node's
+/// own network needs no announcing for it. Asks for the kind every minute.
 #[cfg(not(target_os = "haiku"))]
-static NATIVE: std::sync::Mutex<Option<std::collections::HashMap<String, std::collections::HashMap<String, std::time::Instant>>>> = std::sync::Mutex::new(None);
-
-/// Whether `name` of `kind` was announced on the local network by itself
-/// lately; watches the type from the first time it's asked.
-#[cfg(not(target_os = "haiku"))]
-pub fn native(mdns: &ServiceDaemon, kind: &str, name: &str) -> bool {
-    let mut g = NATIVE.lock().unwrap();
-    let all = g.get_or_insert_with(Default::default);
-    if !all.contains_key(kind) {
-        all.insert(kind.to_string(), Default::default());
-        if let Ok(rx) = mdns.browse(&format!("{kind}.local.")) {
-            let kind = kind.to_string();
-            let _ = std::thread::Builder::new().name("vork-mdns-watch".into()).spawn(move || {
-                while let Ok(ev) = rx.recv() {
-                    let mdns_sd::ServiceEvent::ServiceResolved(s) = ev else { continue };
-                    let own = s.get_addresses().iter().all(|a| matches!(a.to_ip_addr(), std::net::IpAddr::V4(v) if crate::alias::in_range(v)));
-                    if own {
-                        continue;
-                    }
-                    let name = s.get_fullname().split('.').next().unwrap_or_default().to_string();
-                    if let Some(e) = NATIVE.lock().unwrap().as_mut().and_then(|a| a.get_mut(&kind)) {
-                        e.insert(name, std::time::Instant::now());
-                    }
-                }
-            });
-        }
-    }
-    all.get(kind).and_then(|e| e.get(name)).is_some_and(|t| t.elapsed() < std::time::Duration::from_secs(600))
+pub fn native(_mdns: &ServiceDaemon, kind: &str, name: &str) -> bool {
+    proxy::native(kind, name)
 }
 
 #[cfg(target_os = "haiku")]
@@ -254,6 +228,80 @@ mod proxy {
     /// By full name (`name._kind._tcp.local`).
     static ENTRIES: Mutex<Option<HashMap<String, Entry>>> = Mutex::new(None);
     static SOCK: OnceLock<Option<UdpSocket>> = OnceLock::new();
+    /// Instances (full name, lowercase) the devices themselves announced here, when last heard.
+    static NATIVE: Mutex<Option<HashMap<String, Instant>>> = Mutex::new(None);
+    /// Kinds asked for, and when.
+    static ASKED: Mutex<Option<HashMap<String, Instant>>> = Mutex::new(None);
+    /// How long a device heard announcing itself counts as being here.
+    const NATIVE_FOR: Duration = Duration::from_secs(600);
+
+    /// Whether the device announces this instance on the network itself
+    /// lately; asks for its kind every minute (everyone holding one answers).
+    pub fn native(kind: &str, name: &str) -> bool {
+        let Some(sock) = sock() else { return false };
+        let due = {
+            let mut g = ASKED.lock().unwrap();
+            let a = g.get_or_insert_with(Default::default);
+            let due = a.get(kind).is_none_or(|t| t.elapsed() >= AGAIN);
+            if due {
+                a.insert(kind.to_string(), Instant::now());
+            }
+            due
+        };
+        if due {
+            let mut q = vec![0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0];
+            put_name(&mut q, &format!("{kind}.local"));
+            q.extend_from_slice(&[0, 12, 0, 1]);
+            send(sock, &q);
+        }
+        let f = format!("{name}.{kind}.local").to_ascii_lowercase();
+        NATIVE.lock().unwrap().as_ref().and_then(|n| n.get(&f)).is_some_and(|t| t.elapsed() < NATIVE_FOR)
+    }
+
+    /// From a response: the instances announced by the devices themselves:
+    /// an SRV record whose host isn't the instance's name (a node's own
+    /// record's), or whose host has an address outside vØrk.
+    pub(super) fn natives(p: &[u8]) -> Vec<String> {
+        let Some(recs) = answers(p) else { return vec![] };
+        let mut out = Vec::new();
+        for (name, kind, at, _) in &recs {
+            if *kind != 33 {
+                continue;
+            }
+            let Some((target, _)) = read_name(p, at + 6) else { continue };
+            let instance = name.split('.').next().unwrap_or_default();
+            let ours = target == format!("{instance}.local");
+            let outside = recs.iter().any(|(n, k, at, len)| *n == target && *k == 1 && *len == 4 && !crate::alias::in_range(Ipv4Addr::new(p[*at], p[at + 1], p[at + 2], p[at + 3])));
+            if !ours || outside {
+                out.push(name.clone());
+            }
+        }
+        out
+    }
+
+    /// A response's records: name, type, where the data starts, its length.
+    fn answers(p: &[u8]) -> Option<Vec<(String, u16, usize, usize)>> {
+        if p.len() < 12 || p[2] & 0x80 == 0 {
+            return None;
+        }
+        let count = |i: usize| u16::from_be_bytes([p[i], p[i + 1]]) as usize;
+        let mut at = 12;
+        for _ in 0..count(4) {
+            at = read_name(p, at)?.1 + 4;
+        }
+        let mut out = Vec::new();
+        for _ in 0..(count(6) + count(8) + count(10)).min(64) {
+            let (name, next) = read_name(p, at)?;
+            let head = p.get(next..next + 10)?;
+            let kind = u16::from_be_bytes([head[0], head[1]]);
+            let len = u16::from_be_bytes([head[8], head[9]]) as usize;
+            let data = next + 10;
+            p.get(data..data + len)?;
+            out.push((name, kind, data, len));
+            at = data + len;
+        }
+        Some(out)
+    }
 
     fn full(s: &Proxied) -> String {
         format!("{}.{}.local", s.name, s.kind)
@@ -271,7 +319,10 @@ mod proxy {
     pub fn remove(f: &str) {
         let gone = ENTRIES.lock().unwrap().as_mut().and_then(|e| e.remove(f));
         if let (Some(e), Some(sock)) = (gone, sock()) {
-            send(sock, &records(&e.s, e.ip, 0));
+            // The device announcing itself here holds the same PTR and TXT:
+            // only this node's own SRV and address go.
+            let here = NATIVE.lock().unwrap().as_ref().and_then(|n| n.get(&f.to_ascii_lowercase())).is_some_and(|t| t.elapsed() < NATIVE_FOR);
+            send(sock, &records_of(&e.s, e.ip, 0, !here));
         }
     }
 
@@ -329,6 +380,15 @@ mod proxy {
         loop {
             let mut due: Vec<(String, Vec<u8>)> = Vec::new();
             if let Ok((n, _)) = sock.recv_from(&mut buf) {
+                let seen = natives(&buf[..n]);
+                if !seen.is_empty() {
+                    let mut g = NATIVE.lock().unwrap();
+                    let m = g.get_or_insert_with(Default::default);
+                    m.retain(|_, t| t.elapsed() < NATIVE_FOR);
+                    for f in seen {
+                        m.insert(f, Instant::now());
+                    }
+                }
                 if let Some(qs) = questions(&buf[..n]) {
                     let g = ENTRIES.lock().unwrap();
                     for (f, e) in g.iter().flatten() {
@@ -382,12 +442,19 @@ mod proxy {
 
     /// A response with the service's PTR, SRV, TXT and its host's A record.
     pub(super) fn records(s: &Proxied, ip: Ipv4Addr, ttl: u32) -> Vec<u8> {
+        records_of(s, ip, ttl, true)
+    }
+
+    /// The same, without the PTR and TXT records unless `all`.
+    fn records_of(s: &Proxied, ip: Ipv4Addr, ttl: u32, all: bool) -> Vec<u8> {
         let f = full(s);
         let host = format!("{}.local", s.name);
-        let mut out = vec![0, 0, 0x84, 0, 0, 0, 0, 4, 0, 0, 0, 0];
-        let mut ptr = Vec::new();
-        put_name(&mut ptr, &f);
-        put_record(&mut out, &format!("{}.local", s.kind), 12, false, ttl, &ptr);
+        let mut out = vec![0, 0, 0x84, 0, 0, 0, 0, if all { 4 } else { 2 }, 0, 0, 0, 0];
+        if all {
+            let mut ptr = Vec::new();
+            put_name(&mut ptr, &f);
+            put_record(&mut out, &format!("{}.local", s.kind), 12, false, ttl, &ptr);
+        }
         let mut srv = vec![0, 0, 0, 0];
         srv.extend_from_slice(&s.port.to_be_bytes());
         put_name(&mut srv, &host);
@@ -402,7 +469,9 @@ mod proxy {
         if txt.is_empty() {
             txt.push(0);
         }
-        put_record(&mut out, &f, 16, true, ttl, &txt);
+        if all {
+            put_record(&mut out, &f, 16, true, ttl, &txt);
+        }
         put_record(&mut out, &host, 1, true, ttl, &ip.octets());
         out
     }
@@ -507,6 +576,18 @@ mod tests {
         q.extend_from_slice(b"\x09_sendspin\x04_tcp\x05local\x00\x00\x0c\x00\x01");
         q.extend_from_slice(b"\x06PLAYER\xc0\x0c\x00\x21\x80\x01");
         assert_eq!(proxy::questions(&q).unwrap(), vec!["_sendspin._tcp.local".to_string(), "player._sendspin._tcp.local".to_string()]);
+        // A node's own records are no device's; the device's own are.
+        assert!(proxy::natives(&r).is_empty());
+        let mut lite = s.clone();
+        lite.name = "esp".into();
+        let mut d = proxy::records(&lite, "10.10.20.5".parse().unwrap(), 120);
+        assert_eq!(proxy::natives(&d), vec!["esp._sendspin._tcp.local".to_string()]);
+        // Another host for the same instance: the device itself.
+        d = proxy::records(&s, "198.18.246.233".parse().unwrap(), 120);
+        while let Some(at) = d.windows(14).position(|w| w == b"\x06player\x05local\x00") {
+            d.splice(at..at + 7, b"\x06sdream".iter().copied());
+        }
+        assert_eq!(proxy::natives(&d).len(), 1);
     }
 
     #[test]
