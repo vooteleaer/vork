@@ -135,6 +135,85 @@ pub fn native(_mdns: &ServiceDaemon, _kind: &str, _name: &str) -> bool {
     false
 }
 
+/// A service of a kind this node shares (`mdns_share`), announced on the
+/// local network by a program on this machine: its port and TXT.
+#[cfg(not(target_os = "haiku"))]
+type Here = std::collections::HashMap<String, (u16, Vec<(String, String)>)>;
+
+/// The services of each shared kind on this machine, by instance name.
+#[cfg(not(target_os = "haiku"))]
+static SHARED: std::sync::Mutex<Option<std::collections::HashMap<String, Here>>> = std::sync::Mutex::new(None);
+
+/// Whether an address is this machine's own outside vØrk (its LAN address):
+/// a service announced there runs here. One at a vØrk address is another
+/// node announcing a device's service for it, never shared again.
+#[cfg(not(target_os = "haiku"))]
+fn here(ip: std::net::IpAddr) -> bool {
+    use std::net::IpAddr;
+    let ours = match ip {
+        IpAddr::V4(v) => !v.is_loopback() && !v.is_unspecified() && !crate::alias::in_range(v),
+        // Not link-local (needs its interface) nor fd00::/8 (vØrk's own addresses live there).
+        IpAddr::V6(v) => !v.is_loopback() && !v.is_unspecified() && v.segments()[0] & 0xffc0 != 0xfe80 && v.segments()[0] & 0xff00 != 0xfd00,
+    };
+    ours && std::net::UdpSocket::bind(std::net::SocketAddr::new(ip, 0)).is_ok()
+}
+
+/// The services of the kinds in `kinds` that programs on this machine
+/// announce on the local network, for the owner's devices to announce on
+/// theirs at this node's vØrk address (as a Lite device asks for its own):
+/// the `mdns` list of a paths answer. Watches each kind from the first time
+/// it's asked, so the first answer may come empty.
+#[cfg(not(target_os = "haiku"))]
+pub fn shared(mdns: &ServiceDaemon, kinds: &[String]) -> Vec<serde_json::Value> {
+    let mut g = SHARED.lock().unwrap();
+    let all = g.get_or_insert_with(Default::default);
+    let mut out = Vec::new();
+    for kind in kinds {
+        if !all.contains_key(kind) {
+            all.insert(kind.clone(), Default::default());
+            if let Ok(rx) = mdns.browse(&format!("{kind}.local.")) {
+                let kind = kind.clone();
+                let suffix = format!(".{kind}.local.");
+                let _ = std::thread::Builder::new().name("vork-mdns-share".into()).spawn(move || {
+                    while let Ok(ev) = rx.recv() {
+                        let mut g = SHARED.lock().unwrap();
+                        let Some(e) = g.as_mut().and_then(|a| a.get_mut(&kind)) else { continue };
+                        match ev {
+                            mdns_sd::ServiceEvent::ServiceResolved(s) => {
+                                let Some(name) = s.get_fullname().strip_suffix(&suffix) else { continue };
+                                if s.get_addresses().iter().any(|a| here(a.to_ip_addr())) {
+                                    let txt = s.get_properties().iter().map(|p| (p.key().to_string(), p.val_str().to_string())).collect();
+                                    e.insert(name.to_string(), (s.get_port(), txt));
+                                } else {
+                                    e.remove(name);
+                                }
+                            }
+                            mdns_sd::ServiceEvent::ServiceRemoved(_, full) => {
+                                if let Some(name) = full.strip_suffix(&suffix) {
+                                    e.remove(name);
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                });
+            }
+        }
+        let mut names: Vec<_> = all.get(kind).into_iter().flatten().collect();
+        names.sort_by(|a, b| a.0.cmp(b.0));
+        for (name, (port, txt)) in names {
+            let txt: serde_json::Map<String, serde_json::Value> = txt.iter().map(|(k, v)| (k.clone(), v.clone().into())).collect();
+            out.push(serde_json::json!({ "type": kind, "name": name, "port": port, "txt": txt }));
+        }
+    }
+    out
+}
+
+#[cfg(target_os = "haiku")]
+pub fn shared(_mdns: &ServiceDaemon, _kinds: &[String]) -> Vec<serde_json::Value> {
+    Vec::new()
+}
+
 /// Announces a service of one of the owner's devices; its full name, to withdraw it.
 #[cfg(not(target_os = "haiku"))]
 pub fn announce(mdns: &ServiceDaemon, s: &Proxied, ip: std::net::Ipv4Addr) -> Option<String> {
@@ -193,5 +272,12 @@ mod tests {
         assert_eq!(l[0].kind, "_esphomelib._tcp");
         assert_eq!(l[0].port, 6053);
         assert!(l[0].txt.contains(&("mac".into(), "aca7043c28d8".into())));
+    }
+
+    #[test]
+    fn vork_and_loopback_addresses_are_not_here() {
+        for a in ["127.0.0.1", "198.18.246.233", "0.0.0.0", "::1", "fdf6:e947::1", "fe80::1", "192.0.2.1"] {
+            assert!(!here(a.parse().unwrap()), "{a}");
+        }
     }
 }

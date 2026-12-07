@@ -64,7 +64,7 @@ As a service:
 
 Testing tools: `--ping <address>` once a second; `--bench <address> --bench-rate <Mbit/s>` sends paced traffic (1200-byte packets) and the receiver logs what arrives and the loss each second. There is no congestion control in the bench: above the ceiling it just loses packets.
 
-Options (file or flags): `paths` (paths per session through different first hops, default 2), `spread` (`spray` or `dup`), `lite` (don't relay, small devices), `direct` (try a direct link to the far end of a session; reveals your address to it), `announce = false` / `--no-announce` (reach others without being findable), `map_port` (ask the router to open the port: UPnP, then PCP/NAT-PMP; `gateway` if the router isn't x.y.z.1), `log` (`warn`, `info`, `debug`), `log_file`. Stop with Ctrl-C, which also removes a router mapping.
+Options (file or flags): `paths` (paths per session through different first hops, default 2), `spread` (`spray` or `dup`), `lite` (don't relay, small devices), `direct` (try a direct link to the far end of a session; reveals your address to it), `announce = false` / `--no-announce` (reach others without being findable), `map_port` (ask the router to open the port: UPnP, then PCP/NAT-PMP; `gateway` if the router isn't x.y.z.1), `mdns_share` (kinds of mDNS services on this machine, such as `["_sendspin._tcp"]`, that the owner's other devices announce on their local networks at this node's vØrk address; ADR-0023 addendum), `log` (`warn`, `info`, `debug`), `log_file`. Stop with Ctrl-C, which also removes a router mapping.
 
 ### Testing on real machines
 

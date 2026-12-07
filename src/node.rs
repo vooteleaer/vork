@@ -479,6 +479,8 @@ pub struct Config {
     pub destinations: Vec<String>,
     /// The owner's other devices: direct links with them even without `direct`.
     pub devices: Vec<Hash>,
+    /// Kinds of mDNS services on this machine for the owner's devices to announce on their networks.
+    pub mdns_share: Vec<String>,
     /// Test: request this many bytes from a destination, again and again.
     pub fetch: Option<(Hash, usize)>,
     /// Test: identify in sessions we open.
@@ -4946,7 +4948,13 @@ impl Node {
         let mut destinations: Vec<serde_json::Value> =
             self.local.iter().map(|(d, l)| json!({ "dest": hex::encode(d), "service": l.name })).collect();
         destinations.sort_by(|a, b| a["dest"].as_str().cmp(&b["dest"].as_str()));
-        json!({ "paths": paths, "names": names, "destinations": destinations })
+        // Services of programs on this machine it shares (`mdns_share`): the
+        // owner's devices announce them on their networks, as a Lite device's.
+        let mdns = match &self.mdns {
+            Some(m) if !self.cfg.mdns_share.is_empty() => crate::lan::shared(m, &self.cfg.mdns_share),
+            _ => Vec::new(),
+        };
+        json!({ "paths": paths, "names": names, "destinations": destinations, "mdns": mdns })
     }
 
     /// The owner's devices and the services on them, as they told this node

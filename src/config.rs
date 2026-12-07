@@ -69,7 +69,12 @@ pub struct FileConfig {
     /// them even when `direct` is off (ADR-0011).
     #[serde(default)]
     pub devices: Vec<String>,
-    pub log: Option<String>,
+    /// Kinds of mDNS services on this machine (`_sendspin._tcp`) that the
+    /// owner's devices announce on their local networks, at this node's
+    /// vØrk address.
+    #[serde(default)]
+    pub mdns_share: Vec<String>,
+    pub log:Option<String>,
     pub log_file: Option<PathBuf>,
     pub control: Option<String>,
     /// Unix: other local users who may manage the node through its control

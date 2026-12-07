@@ -403,6 +403,13 @@ pub fn settings(a: RunArgs) -> Result<Settings> {
             .iter()
             .map(|d| hex::decode(d.trim()).ok().and_then(|b| <[u8; 16]>::try_from(b).ok()).with_context(|| format!("devices: {d} isn't an address (32 hex digits)")))
             .collect::<Result<_>>()?,
+        mdns_share: {
+            let ok = |k: &str| k.split_once('.').is_some_and(|(s, p)| s.len() > 1 && s.starts_with('_') && matches!(p, "_tcp" | "_udp"));
+            if let Some(k) = file.mdns_share.iter().find(|k| !ok(k)) {
+                bail!("mdns_share: {k} isn't a service type such as _sendspin._tcp");
+            }
+            file.mdns_share.clone()
+        },
         fetch: match a.fetch {
             Some(f) => {
                 let (d, n) = f.split_once(':').context("--fetch ADDRESS:BYTES")?;
