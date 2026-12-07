@@ -1807,8 +1807,8 @@ impl Node {
         let mut v: Vec<(u8, u32)> = by_via
             .iter()
             .filter(|(via, _)| {
-                let n = &self.neighbors[*via];
-                n.up && (!self.is_lite(**via) || n.hash == Some(*dest) || n.hash == self.dest_identity(dest))
+                let Some(n) = self.neighbors.get(*via) else { return false };
+                n.up &&(!self.is_lite(**via) || n.hash == Some(*dest) || n.hash == self.dest_identity(dest))
             })
             .map(|(via, r)| (r.hops, *via))
             .collect();
@@ -3187,6 +3187,16 @@ impl Node {
                 self.neighbor_by_key.remove(&n.x_pub);
             }
         }
+        self.forget_routes_via(id);
+    }
+
+    /// Drops the routes learned through a neighbor that is gone: its id is no
+    /// longer in `neighbors`, and a new neighbor may get the same id later.
+    fn forget_routes_via(&mut self, id: u32) {
+        self.routes.retain(|_, by| {
+            by.remove(&id);
+            !by.is_empty()
+        });
     }
 
     /// Room for a new anonymous neighbor: the longest-silent one that dialed
@@ -4222,6 +4232,7 @@ impl Node {
                 self.neighbor_by_key.remove(&n.x_pub);
                 debug(format!("learned node {} didn't answer", n.addr.map(|a| a.to_string()).unwrap_or_default()));
             }
+            self.forget_routes_via(id);
         }
     }
 
