@@ -23,7 +23,7 @@ Repo: https://github.com/vooteleaer/vork.git
 Builds:
   - versionName: 0.9.0
     versionCode: 90000
-    commit: v0.9.0
+    commit: 9b7f4ce6c43782cb7e11f604c25a238fc5341d57
     subdir: clients/android/net
     sudo:
       - apt-get update
