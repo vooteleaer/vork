@@ -8,6 +8,16 @@
 //! grows like TCP's (slow start, then additive increase) and halves on loss,
 //! detected when three later segments arrived or a retransmission timer ran out.
 //!
+//! Paths reorder (several at once, relays, timer granularity), and a
+//! reordered segment taken for lost halved the window for nothing: on a
+//! 20 ms path, 0..2 ms of jitter halved throughput. So, after RFC 8985
+//! (RACK): once reordering is seen, counting later segments no longer
+//! declares a loss, only time does; and a retransmission acknowledged
+//! sooner than half the smallest round trip was needless (the original
+//! got there, or only its acknowledgment was lost), which undoes the
+//! window's cut and widens the time allowed for reordering, for 16
+//! recoveries. Sender-side only: the wire is unchanged.
+//!
 //! The byte stream carries messages, each prefixed with its length (u32).
 
 use std::collections::{BTreeMap, VecDeque};
@@ -26,6 +36,9 @@ const MAX_RTO: Duration = Duration::from_secs(10);
 const INIT_RTO: Duration = Duration::from_secs(1);
 const ACK_EVERY: u32 = 2;
 const ACK_DELAY: Duration = Duration::from_millis(10);
+/// The smallest round trip (seconds) on which a needless resend is told
+/// apart: below it, half a round trip is within the timers' granularity.
+const MIN_SPURIOUS_RTT: f64 = 0.004;
 /// Later segments that must have arrived before a missing one counts as lost.
 const REORDER: u32 = 3;
 
@@ -43,6 +56,8 @@ struct Sent {
     data: Vec<u8>,
     sent: Instant,
     retx: bool,
+    /// Resent because it was taken for lost (not a tail probe).
+    resent_lost: bool,
     sacked: bool,
     lost: bool,
 }
@@ -60,6 +75,19 @@ pub struct Stream {
     recover: Option<u32>,
     /// Send time of the latest-sent segment acknowledged so far (RACK).
     rack: Option<Instant>,
+    /// The smallest round trip seen.
+    min_rtt: Option<f64>,
+    /// The highest segment acknowledged so far.
+    fack: Option<u32>,
+    /// A segment never resent arrived after a later one: the path reorders.
+    reordering: bool,
+    /// The time allowed for reordering, in quarters of the smallest round trip.
+    reo_mult: u32,
+    /// Recoveries since the last needless resend: after 16, the time
+    /// allowed for reordering goes back to a quarter round trip (RFC 8985).
+    calm: u32,
+    /// The window and threshold before the last cut, to undo a needless one.
+    undo: Option<(f64, f64)>,
     /// Last time an acknowledgment covered something new.
     progress: Instant,
     /// A tail probe went out since then.
@@ -72,6 +100,8 @@ pub struct Stream {
     pub retransmits: u64,
     pub timeouts: u64,
     pub losses: u64,
+    /// Retransmissions found needless (the original was acknowledged).
+    pub spurious: u64,
 }
 
 impl Default for Stream {
@@ -88,6 +118,12 @@ impl Default for Stream {
             rto: INIT_RTO,
             recover: None,
             rack: None,
+            min_rtt: None,
+            fack: None,
+            reordering: false,
+            reo_mult: 1,
+            calm: 0,
+            undo: None,
             progress: Instant::now(),
             probed: false,
             rcv_next: 0,
@@ -98,6 +134,7 @@ impl Default for Stream {
             retransmits: 0,
             timeouts: 0,
             losses: 0,
+            spurious: 0,
         }
     }
 }
@@ -173,6 +210,7 @@ impl Stream {
 
     fn rtt_sample(&mut self, rtt: Duration) {
         let r = rtt.as_secs_f64();
+        self.min_rtt = Some(self.min_rtt.map_or(r, |m| m.min(r)));
         match self.srtt {
             None => {
                 self.srtt = Some(r);
@@ -200,9 +238,45 @@ impl Stream {
     fn on_loss(&mut self) {
         if self.recover.is_none() {
             self.losses += 1;
+            self.undo = Some((self.cwnd, self.ssthresh));
+            self.calm += 1;
+            if self.calm >= 16 {
+                self.reo_mult = 1;
+                self.calm = 0;
+            }
             self.ssthresh = (self.cwnd / 2.0).max(2.0);
             self.cwnd = self.ssthresh;
             self.recover = Some(self.next_seq);
+        }
+    }
+
+    /// A segment acknowledged for the first time: was it reordered, and was
+    /// its retransmission needless?
+    fn first_ack(&mut self, seq: u32, sent: Instant, retx: bool, resent_lost: bool, now: Instant) {
+        if let Some(f) = self.fack {
+            let behind = f.wrapping_sub(seq);
+            if !retx && behind > 0 && behind < u32::MAX / 2 {
+                self.reordering = true;
+            }
+        }
+        if self.fack.is_none_or(|f| seq.wrapping_sub(f) < u32::MAX / 2) {
+            self.fack = Some(seq);
+        }
+        // Acknowledged sooner than any round trip after its resend: the
+        // original's acknowledgment, so the resend (and the cut) was needless.
+        // Only on round trips well above the timers' granularity, where
+        // "sooner than half of one" can be told.
+        if resent_lost && self.min_rtt.is_some_and(|m| m >= MIN_SPURIOUS_RTT && now.duration_since(sent).as_secs_f64() < m / 2.0) {
+            self.spurious += 1;
+            // Wider for reordering (a lost acknowledgment looks the same, so
+            // it widens only the time allowed, as RFC 8985's DSACK does).
+            self.reo_mult = (self.reo_mult + 1).min(4);
+            self.calm = 0;
+            if let Some((cwnd, ssthresh)) = self.undo.take() {
+                self.cwnd = self.cwnd.max(cwnd);
+                self.ssthresh = self.ssthresh.max(ssthresh);
+                self.recover = None;
+            }
         }
     }
 
@@ -216,6 +290,7 @@ impl Stream {
                         self.rtt_sample(now - s.sent);
                     }
                     if !s.sacked {
+                        self.first_ack(self.una, s.sent, s.retx, s.resent_lost, now);
                         acked += 1;
                         self.rack = Some(self.rack.map_or(s.sent, |r| r.max(s.sent)));
                     }
@@ -236,11 +311,12 @@ impl Stream {
                         s.sacked = true;
                         s.lost = false;
                         acked += 1;
-                        let (sent, retx) = (s.sent, s.retx);
+                        let (sent, retx, resent_lost) = (s.sent, s.retx, s.resent_lost);
                         self.rack = Some(self.rack.map_or(sent, |r| r.max(sent)));
                         if !retx {
                             self.rtt_sample(now - sent);
                         }
+                        self.first_ack(seq, sent, retx, resent_lost, now);
                     }
                 }
                 highest = Some(seq);
@@ -263,13 +339,16 @@ impl Stream {
         }
         // A missing segment is lost when REORDER later segments arrived, or
         // when one sent later than it (a retransmission too) was acknowledged.
-        let reo = Duration::from_secs_f64(self.srtt.unwrap_or(0.0) / 4.0).max(Duration::from_millis(1));
+        // The time allowed for reordering: a quarter of the smallest round
+        // trip, more after needless resends, at most the smoothed round trip.
+        let srtt = self.srtt.unwrap_or(0.0);
+        let reo = Duration::from_secs_f64((self.min_rtt.unwrap_or(srtt) / 4.0 * self.reo_mult as f64).min(srtt)).max(Duration::from_millis(1));
         let mut lost = false;
         for (seq, s) in self.inflight.iter_mut() {
             if s.sacked || s.lost {
                 continue;
             }
-            let by_count = !s.retx && highest.is_some_and(|h: u32| h.wrapping_sub(*seq) >= REORDER && h.wrapping_sub(*seq) < u32::MAX / 2);
+            let by_count = !self.reordering && !s.retx && highest.is_some_and(|h: u32| h.wrapping_sub(*seq) >= REORDER && h.wrapping_sub(*seq) < u32::MAX / 2);
             let by_time = self.rack.is_some_and(|r| s.sent + reo < r);
             if by_count || by_time {
                 s.lost = true;
@@ -294,6 +373,7 @@ impl Stream {
             }
             self.progress = now;
             self.timeouts += 1;
+            self.undo = None;
             self.ssthresh = (self.cwnd / 2.0).max(2.0);
             self.cwnd = 2.0;
             self.recover = Some(self.next_seq);
@@ -320,6 +400,7 @@ impl Stream {
             if s.lost {
                 s.lost = false;
                 s.retx = true;
+                s.resent_lost = true;
                 s.sent = now;
                 self.retransmits += 1;
                 out.push(Out::Seg { seq: *seq, data: s.data.clone() });
@@ -331,7 +412,7 @@ impl Stream {
             let data: Vec<u8> = self.pending.drain(..n).collect();
             let seq = self.next_seq;
             self.next_seq = self.next_seq.wrapping_add(1);
-            self.inflight.insert(seq, Sent { data: data.clone(), sent: now, retx: false, sacked: false, lost: false });
+            self.inflight.insert(seq, Sent { data: data.clone(), sent: now, retx: false, resent_lost: false, sacked: false, lost: false });
             out.push(Out::Seg { seq, data });
             budget -= 1;
         }
@@ -476,10 +557,88 @@ mod sim {
                 }
             }
             if !b.messages().unwrap().is_empty() {
-                println!("  timeouts {} loss events {} resent {} cwnd {:.1} srtt {:?}", a.timeouts, a.losses, a.retransmits, a.cwnd, a.srtt());
+                println!("  timeouts {} loss events {} resent {} cwnd {:.1} srtt {:?} needless {} reordering {} min_rtt {:?}", a.timeouts, a.losses, a.retransmits, a.cwnd, a.srtt(), a.spurious, a.reordering, a.min_rtt);
                 return (now - start).as_secs_f64();
             }
             assert!(now - start < Duration::from_secs(600), "stuck: una {} next {} cwnd {} rto {:?}", a.una, a.next_seq, a.cwnd, a.rto);
+        }
+    }
+
+    /// A path like a real one: `rtt_ms` round trip, a bottleneck of
+    /// `rate` segments a millisecond with a queue of `queue` segments
+    /// (overflow is dropped: the only loss), and each segment delayed by a
+    /// further 0..`jitter_ms` at random, which reorders them. Returns
+    /// simulated seconds, segments resent, and segments that arrived twice
+    /// (resent needlessly).
+    pub fn path(bytes: usize, rtt_ms: u64, rate: f64, queue: usize, jitter_ms: u64, seed: u64) -> (f64, u64, u64) {
+        let mut rng = seed;
+        let mut rand = move || {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            rng
+        };
+        let (mut a, mut b) = (Stream::default(), Stream::default());
+        a.send(&vec![7u8; bytes]);
+        let start = Instant::now();
+        let mut now = start;
+        let one_way = Duration::from_millis(rtt_ms / 2);
+        let per_seg = Duration::from_secs_f64(0.001 / rate);
+        let mut link_free = start;
+        let mut to_b: Vec<(Instant, u32, Vec<u8>)> = Vec::new();
+        let mut to_a: Vec<(Instant, u32, Vec<(u32, u32)>)> = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        let mut dups = 0u64;
+        loop {
+            now += Duration::from_millis(1);
+            let (due, later): (Vec<_>, Vec<_>) = std::mem::take(&mut to_b).into_iter().partition(|(t, _, _)| *t <= now);
+            to_b = later;
+            for (_, seq, d) in due {
+                if !seen.insert(seq) {
+                    dups += 1;
+                }
+                b.on_seg(seq, &d, now);
+            }
+            let (due, later): (Vec<_>, Vec<_>) = std::mem::take(&mut to_a).into_iter().partition(|(t, _, _)| *t <= now);
+            to_a = later;
+            for (_, n, r) in due {
+                a.on_ack(n, &r, now);
+            }
+            for o in a.poll(now) {
+                if let Out::Seg { seq, data } = o {
+                    link_free = link_free.max(now) + per_seg;
+                    let queued = ((link_free - now).as_secs_f64() / per_seg.as_secs_f64()) as usize;
+                    if queued > queue {
+                        link_free -= per_seg; // dropped at the bottleneck
+                        continue;
+                    }
+                    let jitter = Duration::from_millis(if jitter_ms == 0 { 0 } else { rand() % (jitter_ms + 1) });
+                    to_b.push((link_free + one_way + jitter, seq, data));
+                }
+            }
+            for o in b.poll(now) {
+                if let Out::Ack { next, ranges } = o {
+                    to_a.push((now + one_way, next, ranges));
+                }
+            }
+            if !b.messages().unwrap().is_empty() {
+                return ((now - start).as_secs_f64(), a.retransmits, dups);
+            }
+            assert!(now - start < Duration::from_secs(600), "stuck");
+        }
+    }
+
+    /// Reordering alone (no loss beyond the queue): how much is resent for
+    /// nothing, and what it costs. `cargo test --release path_reordering -- --nocapture`
+    #[test]
+    fn path_reordering() {
+        let (steady, _, _) = path(16 << 20, 20, 1.7, 200, 0, 99);
+        for jitter in [0, 2, 5, 10, 20] {
+            let (t, resent, dups) = path(16 << 20, 20, 1.7, 200, jitter, 99);
+            println!("jitter 0..{jitter:2} ms: 16 MiB in {t:5.2} s ({:5.2} MB/s), resent {resent:5}, needlessly {dups:5}", 16.0 / t);
+            // Before RACK's reordering handling, 0..2 ms halved it, 0..20 ms
+            // took it to a tenth.
+            assert!(t < steady * 1.3, "jitter 0..{jitter} ms: {t:.2} s, against {steady:.2} s without");
         }
     }
 
